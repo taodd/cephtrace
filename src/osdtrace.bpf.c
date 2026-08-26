@@ -115,6 +115,21 @@ static __always_inline int read_hprobe_varfield(struct pt_regs *ctx, int varid, 
   return -1;
 }
 
+// Like read_hprobe_varfield but silent when the varid is absent, for
+// optional fields that older DWARF JSON exports do not carry -- the
+// per-invocation bpf_printk would otherwise fire on every traced op.
+static __always_inline int read_hprobe_varfield_opt(struct pt_regs *ctx, int varid, void *dst, size_t size) {
+  struct VarField *vf = bpf_map_lookup_elem(&hprobes, &varid);
+  if (NULL == vf)
+    return -1;
+  __u64 v = fetch_register(ctx, vf->varloc.reg);
+  __u64 addr = fetch_var_member_addr(v, vf);
+  if (addr == 0)
+    return -1;
+  bpf_probe_read_user(dst, size, (void *)addr);
+  return 0;
+}
+
 static __always_inline int read_hprobe_utime(struct pt_regs *ctx, int varid, __u64 *nsec_dst) {
   struct VarField *vf = bpf_map_lookup_elem(&hprobes, &varid);
   if (NULL != vf) {
@@ -565,7 +580,7 @@ int uprobe_txc_state_proc(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_log_op_stats(struct pt_regs *ctx) {
   bpf_printk("Entered into uprobe_log_op_stats\n");
-  int varid = 90;
+  int varid = 210;
   struct op_k key;
   __builtin_memset(&key, 0, sizeof(key));
   read_hprobe_varfield(ctx, varid++, &key.owner, sizeof(key.owner));
@@ -597,9 +612,17 @@ int uprobe_log_op_stats(struct pt_regs *ctx) {
   return 0;
 }
 
+// Varid layout for PrimaryLogPG::log_op_stats (base 210), in declaration
+// order of its varpath list in osdtrace.cc:
+//   +0 owner  +1 tid  +2 inb  +3 outb  +4 recv_stamp  +5 header.type
+//   +6 pg m_pool  +7 pg m_seed  +8 object-name len  +9 object-name data ptr
+//   +10 MOSDOp::ops _M_start  +11 _M_finish
+// Slots 0..5 preserve the legacy layout so embedded and previously exported
+// 6-entry DWARF JSONs continue to work; varids 6..11 may be absent on older
+// JSONs and degrade cleanly to zeroed fields without dropping the event.
 SEC("uprobe")
 int uprobe_log_op_stats_v2(struct pt_regs *ctx) {
-  int base_varid = 90;
+  int base_varid = 210;
   __u64 recv_stamp = 0;
   if (read_hprobe_utime(ctx, base_varid + 4, &recv_stamp) != 0 || recv_stamp == 0) {
     return 0;
@@ -654,6 +677,38 @@ int uprobe_log_op_stats_v2(struct pt_regs *ctx) {
   op->rb = rb_bytes;
   op->recv_stamp = recv_stamp;
   op->op_type = op_type;
+
+  // Optional detail fields (pg, object name, decoded osd ops).  These run
+  // only after the latency-threshold gate, so the -l fast path is
+  // unaffected.  The MOSDOp casts are only valid for client ops.
+  if (op_type == MSG_OSD_OP) {
+    read_hprobe_varfield_opt(ctx, base_varid + 6, &op->m_pool, sizeof(op->m_pool));
+    read_hprobe_varfield_opt(ctx, base_varid + 7, &op->m_seed, sizeof(op->m_seed));
+
+    __u64 name_len = 0;
+    __u64 str_addr = 0;
+    if (read_hprobe_varfield_opt(ctx, base_varid + 8, &name_len, sizeof(name_len)) == 0 &&
+        read_hprobe_varfield_opt(ctx, base_varid + 9, &str_addr, sizeof(str_addr)) == 0 &&
+        name_len > 0 && str_addr != 0) {
+      __u32 len = name_len;
+      if (len > OBJECT_NAME_LEN - 1)
+        len = OBJECT_NAME_LEN - 1;
+      bpf_probe_read_user(op->object_name, len & (OBJECT_NAME_LEN - 1),
+                          (void *)str_addr);
+    }
+
+    if (CEPH_OSD_OP_SIZE != 0) {
+      __u64 ops_start = 0;
+      if (read_hprobe_varfield_opt(ctx, base_varid + 10, &ops_start,
+                                   sizeof(ops_start)) == 0 &&
+          ops_start != 0) {
+        __u64 ops_finish = 0;
+        if (read_hprobe_varfield_opt(ctx, base_varid + 11, &ops_finish,
+                                     sizeof(ops_finish)) == 0)
+          capture_decoded_osd_ops(op, ops_start, ops_finish);
+      }
+    }
+  }
 
   bpf_ringbuf_submit(op, BPF_RB_NO_WAKEUP);
   return 0;

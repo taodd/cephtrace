@@ -33,7 +33,10 @@ OPTIONS
 
 -s
 
-   Single OP probe mode: log PrimaryLogPG::log_op_stats only (lower overhead).
+   Single OP probe mode (lower overhead): prints one line per client op from
+   PrimaryLogPG::log_op_stats (with pg, object, decoded osd_ops, and latency)
+   in addition to exit-time latency histograms. Note that on busy OSDs this
+   produces per-op stdout output unless filtered with -l.
    The default mode is full tracing with the complete latency breakdown.
 
 -b
