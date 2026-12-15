@@ -157,33 +157,30 @@ int uprobe_send_op(struct pt_regs *ctx) {
 	// an empty buffer::list points _root.next back to &_root
 	__u64 head_addr = m_start + CEPH_OSD_OP_BUFFER_HEAD_OFFSET;
 	__u64 node = 0;
-	if (bpf_probe_read_user(&node, sizeof(node), (void *)head_addr) == 0 &&
-	    node != 0 && node != head_addr) {
+	bpf_probe_read_user(&node, sizeof(node), (void *)head_addr);
+	if (node != head_addr) {
 	  __u64 raw = 0;
 	  __u32 off = 0;
+	  __u64 data = 0;
 	  bpf_probe_read_user(&raw, sizeof(raw),
 			      (void *)(node + CEPH_OSD_OP_BUFFER_RAW_OFFSET));
 	  bpf_probe_read_user(&off, sizeof(off),
 			      (void *)(node + CEPH_OSD_OP_BUFFER_OFF_OFFSET));
-	  if (raw != 0) {
-	    __u64 data = 0;
-	    bpf_probe_read_user(&data, sizeof(data),
-				(void *)(raw + CEPH_OSD_OP_BUFFER_DATA_OFFSET));
-	    if (data != 0) {
-	      __u64 str_start = data + off;
-	      __u8 cls_copy = cls_len;
-	      if (cls_copy > sizeof(val->cls_ops[i].cls_name) - 1)
-		cls_copy = sizeof(val->cls_ops[i].cls_name) - 1;
-	      bpf_probe_read_user(val->cls_ops[i].cls_name, cls_copy,
-				  (void *)str_start);
+	  bpf_probe_read_user(&data, sizeof(data),
+			      (void *)(raw + CEPH_OSD_OP_BUFFER_DATA_OFFSET));
 
-	      __u8 method_copy = method_len;
-	      if (method_copy > sizeof(val->cls_ops[i].method_name) - 1)
-		method_copy = sizeof(val->cls_ops[i].method_name) - 1;
-	      bpf_probe_read_user(val->cls_ops[i].method_name, method_copy,
-				  (void *)(str_start + cls_len));
-	    }
-	  }
+	  __u64 str_start = data + off;
+	  __u8 cls_copy = cls_len;
+	  if (cls_copy > sizeof(val->cls_ops[i].cls_name) - 1)
+	    cls_copy = sizeof(val->cls_ops[i].cls_name) - 1;
+	  bpf_probe_read_user(val->cls_ops[i].cls_name, cls_copy,
+			      (void *)str_start);
+
+	  __u8 method_copy = method_len;
+	  if (method_copy > sizeof(val->cls_ops[i].method_name) - 1)
+	    method_copy = sizeof(val->cls_ops[i].method_name) - 1;
+	  bpf_probe_read_user(val->cls_ops[i].method_name, method_copy,
+			      (void *)(str_start + cls_len));
 	}
       }
       m_start += CEPH_OSD_OP_SIZE;
