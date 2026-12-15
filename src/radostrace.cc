@@ -841,8 +841,16 @@ int main(int argc, char **argv) {
   };
 
   skel->rodata->CEPH_OSD_OP_SIZE = need_size("OSDOp");
-  skel->rodata->CEPH_OSD_OP_BUFFER_CARRIAGE_OFFSET =
-      need_off("OSDOp", {"indata", "_carriage"});
+  // buffer::list begins with buffers_t (_root + _tail = 16 bytes) immediately
+  // followed by _carriage; _buffers._root.next is at carriage_off - 16.
+  // Keep querying indata._carriage so all embedded DWARF JSONs stay compatible.
+  __u32 carriage_off = need_off("OSDOp", {"indata", "_carriage"});
+  if (layout_ok && carriage_off < 16) {
+    cerr << "Invalid OSDOp::indata._carriage offset: " << carriage_off << endl;
+    layout_ok = false;
+  } else if (carriage_off >= 16) {
+    skel->rodata->CEPH_OSD_OP_BUFFER_HEAD_OFFSET = carriage_off - 16;
+  }
   skel->rodata->CEPH_OSD_OP_EXTENT_OFFSET_OFFSET =
       need_off("OSDOp", {"op", "extent", "offset"});
   skel->rodata->CEPH_OSD_OP_EXTENT_LENGTH_OFFSET =
@@ -857,6 +865,7 @@ int main(int argc, char **argv) {
   // these two stay fixed.  Unlike the OSDOp layout they have never been
   // version-gated here.
   skel->rodata->CEPH_OSD_OP_BUFFER_RAW_OFFSET = 8;      // offset to _raw in ptr_node
+  skel->rodata->CEPH_OSD_OP_BUFFER_OFF_OFFSET = 16;     // offset to _off in ptr_node
   skel->rodata->CEPH_OSD_OP_BUFFER_DATA_OFFSET = 32;    // offset to data in raw
 
   if (!layout_ok) {
@@ -872,7 +881,7 @@ int main(int argc, char **argv) {
   clog << "  CEPH_OSD_OP_EXTENT_LENGTH_OFFSET: " << skel->rodata->CEPH_OSD_OP_EXTENT_LENGTH_OFFSET << endl;
   clog << "  CEPH_OSD_OP_CLS_CLASS_OFFSET: " << skel->rodata->CEPH_OSD_OP_CLS_CLASS_OFFSET << endl;
   clog << "  CEPH_OSD_OP_CLS_METHOD_OFFSET: " << skel->rodata->CEPH_OSD_OP_CLS_METHOD_OFFSET << endl;
-  clog << "  CEPH_OSD_OP_BUFFER_CARRIAGE_OFFSET: " << skel->rodata->CEPH_OSD_OP_BUFFER_CARRIAGE_OFFSET << endl;
+  clog << "  CEPH_OSD_OP_BUFFER_HEAD_OFFSET: " << skel->rodata->CEPH_OSD_OP_BUFFER_HEAD_OFFSET << endl;
 
   // Collapse each probed varpath to a single load-time offset.  All the
   // op-rooted chains are offset-only; only this->monc->global_id has an
