@@ -12,8 +12,17 @@ curl --silent --remote-name --location https://download.ceph.com/rpm-squid/el9/n
 chmod +x cephadm
 ./cephadm add-repo --version 19.2.3
 
-# Install ceph packages and debug symbols, needed to generate dwarf.json
-dnf install -y ceph-osd ceph-osd-debuginfo librados2 librbd1 librados2-debuginfo librbd1-debuginfo
+# Install ceph packages and debug symbols needed for DWARF parsing.
+# Fall back to downloading and installing the exact packages with --nodeps if
+# unrelated EPEL runtime dependency splits (e.g. thrift vs thrift0.25) break
+# dnf's full runtime closure, since DWARF comparison only reads ELF/debuginfo
+# files and RPM metadata.
+CEPH_PKGS="ceph-osd ceph-osd-debuginfo ceph-common ceph-common-debuginfo librados2 librbd1 librados2-debuginfo librbd1-debuginfo ceph-debuginfo"
+if ! dnf install -y $CEPH_PKGS; then
+    dnf download --destdir=/tmp/ceph-rpms $CEPH_PKGS
+    rpm -ivh --nodeps /tmp/ceph-rpms/*.rpm
+    rm -rf /tmp/ceph-rpms
+fi
 
 # Get the ceph version for reference file lookup
 matching_ref_version=$(rpm -q ceph-osd --queryformat '%{EPOCH}:%{VERSION}-%{RELEASE}')
