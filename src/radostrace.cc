@@ -53,13 +53,6 @@ func_id_t func_id = {
 };
 
 
-std::map<std::string, int> func_progid = {
-      {"Objecter::_send_op", 0},
-      {"Objecter::_finish_op", 1}
-
-};
-
-
 DwarfParser::probes_t rados_probes = {
       {"Objecter::_send_op",
        {{"op", "tid"},
@@ -118,12 +111,11 @@ static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
   return vfprintf(stderr, format, args);
 }
 
-int attach_uprobe(struct radostrace_bpf *skel,
-	           DwarfParser &dp,
-	           std::string path,
-		   std::string funcname,
-		   int process_id = -1,
-		   int v = 0) {
+int attach_uprobe(struct bpf_program *prog,
+                  DwarfParser &dp,
+                  const std::string &path,
+                  const std::string &funcname,
+                  int process_id = -1) {
 
   std::string pid_path = path;
   if (process_id != -1) {
@@ -137,63 +129,22 @@ int attach_uprobe(struct radostrace_bpf *skel,
     cerr << "Warning: func_addr is zero for " << funcname << " in " << path << ", skipping uprobe" << endl;
     return -1;
   }
-  if (v > 0)
-      funcname = funcname + "_v" + std::to_string(v);
-  int prog_id = func_progid[funcname];
   struct bpf_link *ulink = bpf_program__attach_uprobe(
-      *skel->skeleton->progs[prog_id].prog,
+      prog,
       false /* not uretprobe */,
       process_id,  // Use the specified process ID
       pid_path.c_str(), func_addr);
   if (!ulink) {
-    cerr << "Failed to attach uprobe to " << funcname << endl;
-    return -errno;
+    int err = -errno;
+    cerr << "Failed to attach uprobe to " << funcname << ": "
+         << strerror(-err) << endl;
+    return err;
   }
 
   if (process_id > 0) {
     clog << "uprobe " << funcname << " attached to process " << process_id << endl;
   } else {
     clog << "uprobe " << funcname << " attached to all processes" << endl;
-  }
-  return 0;
-}
-
-int attach_retuprobe(struct radostrace_bpf *skel,
-	           DwarfParser &dp,
-	           std::string path,
-		   std::string funcname,
-		   int process_id = -1,
-		   int v = 0) {
-
-  std::string pid_path = path;
-  if (process_id != -1) {
-    pid_path = "/proc/" + std::to_string(process_id) + "/root" + path;
-  }
-
-  std::string path_basename = get_basename(path);
-  auto &func2pc = dp.mod_func2pc[path_basename];
-  size_t func_addr = func2pc[funcname];
-  if (func_addr == 0) {
-    cerr << "Warning: func_addr is zero for " << funcname << " in " << path << ", skipping uretprobe" << endl;
-    return -1;
-  }
-  if (v > 0)
-      funcname = funcname + "_v" + std::to_string(v);
-  int prog_id = func_progid[funcname];
-  struct bpf_link *ulink = bpf_program__attach_uprobe(
-      *skel->skeleton->progs[prog_id].prog,
-      true /* uretprobe */,
-      process_id,  // Use the specified process ID
-      pid_path.c_str(), func_addr);
-  if (!ulink) {
-    cerr << "Failed to attach uretprobe to " << funcname << endl;
-    return -errno;
-  }
-
-  if (process_id > 0) {
-    clog << "uretprobe " << funcname << " attached to process " << process_id << endl;
-  } else {
-    clog << "uretprobe " << funcname << " attached to all processes" << endl;
   }
   return 0;
 }
@@ -1006,8 +957,8 @@ int main(int argc, char **argv) {
   // three libs, tentacle (Objecter only in libceph-common) would attach
   // nothing and silently produce zero trace rows.
   for (const auto& p : rados_lib_paths) {
-    attach_uprobe(skel, dwarfparser, p, "Objecter::_send_op", process_id);
-    attach_uprobe(skel, dwarfparser, p, "Objecter::_finish_op", process_id);
+    attach_uprobe(skel->progs.uprobe_send_op, dwarfparser, p, "Objecter::_send_op", process_id);
+    attach_uprobe(skel->progs.uprobe_finish_op, dwarfparser, p, "Objecter::_finish_op", process_id);
   }
 
   clog << "New a ring buffer" << endl;
