@@ -81,5 +81,11 @@ inline uint32_t calc_osd_lru_map_entries(int ncpus) {
         std::min(MAX_LRU_ENTRIES, std::max(MIN_LRU_ENTRIES, scaled)));
 }
 
+// Global debug mode flag shared by tracers and the DWARF parser.
+inline bool &get_debug_mode() {
+    static bool debug_mode = false;
+    return debug_mode;
+}
+
 #endif // UTILS_H
 

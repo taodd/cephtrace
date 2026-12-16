@@ -5,6 +5,14 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
+const volatile __u8 DEBUG_OUTPUT = 0;
+
+#define debug_printk(fmt, ...)        \
+  do {                                \
+    if (DEBUG_OUTPUT)                 \
+      bpf_printk(fmt, ##__VA_ARGS__); \
+  } while (0)
+
 #define MAX_REQUESTS 1024
 #define CEPH_PG_MAX_SIZE 8
 #define CEPH_OID_INLINE_LEN 24
@@ -212,15 +220,15 @@ int trace_send_request(struct pt_regs *ctx)
     __u64 tid;
     __u32 primary_osd;
     
-    bpf_printk("trace_send_request: entered\n");
+    debug_printk("trace_send_request: entered\n");
     
     // Read transaction ID
     if (bpf_core_read(&tid, sizeof(tid), &req->r_tid) != 0) {
-        bpf_printk("trace_send_request: failed to read tid\n");
+        debug_printk("trace_send_request: failed to read tid\n");
         return 0;
     }
     
-    bpf_printk("trace_send_request: tid=%llu\n", tid);
+    debug_printk("trace_send_request: tid=%llu\n", tid);
         
     // Read primary OSD ID from req->r_osd->o_osd
     struct ceph_osd *osd;
@@ -243,7 +251,7 @@ int trace_send_request(struct pt_regs *ctx)
         client_id = entity_name.num;
     }
     
-    bpf_printk("trace_send_request: client_id=%llu\n", client_id);
+    debug_printk("trace_send_request: client_id=%llu\n", client_id);
     
     // Initialize composite key
     key.client_id = client_id;
@@ -254,7 +262,7 @@ int trace_send_request(struct pt_regs *ctx)
     if (existing_info) {
         // This is a retry - just increment the attempts counter
         existing_info->attempts++;
-        bpf_printk("trace_send_request: Retry detected TID=%llu, attempts=%u\n", tid, existing_info->attempts);
+        debug_printk("trace_send_request: Retry detected TID=%llu, attempts=%u\n", tid, existing_info->attempts);
         return 0; // Exit early, don't re-initialize the event
     }
 
@@ -303,7 +311,7 @@ int trace_send_request(struct pt_regs *ctx)
     if (bpf_core_read(&spgid, sizeof(spgid), &target->spgid) == 0) {
         info->pool_id = spgid.pgid.pool;
         info->pg_id = spgid.pgid.seed;  // This should be the calculated PG ID
-        bpf_printk("trace_send_request: pool_id=%llu, pg_id=%u\n", info->pool_id, info->pg_id);
+        debug_printk("trace_send_request: pool_id=%llu, pg_id=%u\n", info->pool_id, info->pg_id);
     }
 
     // Read flags from target and determine read/write based on CEPH_OSD_FLAG_WRITE
@@ -311,7 +319,7 @@ int trace_send_request(struct pt_regs *ctx)
     if (bpf_core_read(&flags, sizeof(flags), &target->flags) == 0) {
         info->is_write = (flags & CEPH_OSD_FLAG_WRITE) ? 1 : 0;
         info->is_read = !info->is_write;  // If not write, then it's read
-        bpf_printk("trace_send_request: flags=0x%x, is_write=%u, is_read=%u\n", flags, info->is_write, info->is_read);
+        debug_printk("trace_send_request: flags=0x%x, is_write=%u, is_read=%u\n", flags, info->is_write, info->is_read);
     }
     
     // Read all operations from the r_ops array
@@ -332,7 +340,7 @@ int trace_send_request(struct pt_regs *ctx)
                 if (ceph_osd_op_extent(op_type) && info->offset == 0 && info->length == 0) {
                     bpf_core_read(&info->offset, sizeof(info->offset), &req->r_ops[i].extent.offset);
                     bpf_core_read(&info->length, sizeof(info->length), &req->r_ops[i].extent.length);
-                    bpf_printk("trace_send_request: offset=%llu, length=%llu\n", info->offset, info->length);
+                    debug_printk("trace_send_request: offset=%llu, length=%llu\n", info->offset, info->length);
                 } else if (ceph_osd_op_call(op_type)) {
                     // Extract class name and method name for call operations
                     const char *class_name = NULL;
@@ -373,7 +381,7 @@ int trace_send_request(struct pt_regs *ctx)
     }
 
     // Data is already in map, no need to update
-    bpf_printk("trace_send_request: stored key client_id=%llu tid=%llu\n", key.client_id, key.tid);
+    debug_printk("trace_send_request: stored key client_id=%llu tid=%llu\n", key.client_id, key.tid);
     
     return 0;
 }
@@ -388,15 +396,15 @@ int trace_osd_dispatch(struct pt_regs *ctx)
     struct kernel_trace_event *event;
     __u64 end_time;
     
-    bpf_printk("trace_osd_dispatch: entered\n");
+    debug_printk("trace_osd_dispatch: entered\n");
     
     // Extract TID and client ID from message header
     if (bpf_core_read(&key.tid, sizeof(key.tid), &msg->hdr.tid) != 0) {
-        bpf_printk("trace_osd_dispatch: failed to read tid\n");
+        debug_printk("trace_osd_dispatch: failed to read tid\n");
         return 0;
     }
     
-    bpf_printk("trace_osd_dispatch: tid=%llu\n", key.tid);
+    debug_printk("trace_osd_dispatch: tid=%llu\n", key.tid);
     
     // Extract client ID from the OSD connection's osdc->client->msgr.inst.name
     struct ceph_osd *osd;
@@ -414,15 +422,15 @@ int trace_osd_dispatch(struct pt_regs *ctx)
     }
     
     key.client_id = client_id;
-    bpf_printk("trace_osd_dispatch: client_id=%llu\n", key.client_id);
+    debug_printk("trace_osd_dispatch: client_id=%llu\n", key.client_id);
     
     info = bpf_map_lookup_elem(&pending_requests, &key);
     if (!info) {
-        bpf_printk("trace_osd_dispatch: no pending request found for client_id=%llu tid=%llu\n", key.client_id, key.tid);
+        debug_printk("trace_osd_dispatch: no pending request found for client_id=%llu tid=%llu\n", key.client_id, key.tid);
         return 0;
     }
     
-    bpf_printk("trace_osd_dispatch: found pending request\n");
+    debug_printk("trace_osd_dispatch: found pending request\n");
     
     end_time = bpf_ktime_get_ns();
     
@@ -449,13 +457,13 @@ cleanup:
 SEC("kprobe/__prepare_send_request")
 int trace_prepare_send_request(struct pt_regs *ctx)
 {
-    bpf_printk("=== MDS PREPARE_SEND: Function called ===\n");
+    debug_printk("=== MDS PREPARE_SEND: Function called ===\n");
 
     struct ceph_mds_session *session = (struct ceph_mds_session *)PT_REGS_PARM1(ctx);
     struct ceph_mds_request *req = (struct ceph_mds_request *)PT_REGS_PARM2(ctx);
 
     if (!req) {
-        bpf_printk("MDS PREPARE_SEND: req is NULL\n");
+        debug_printk("MDS PREPARE_SEND: req is NULL\n");
         return 0;
     }
 
@@ -467,17 +475,17 @@ int trace_prepare_send_request(struct pt_regs *ctx)
 
     // Read transaction ID
     if (bpf_core_read(&tid, sizeof(tid), &req->r_tid) != 0) {
-        bpf_printk("MDS PREPARE_SEND: FAILED to read TID from req\n");
+        debug_printk("MDS PREPARE_SEND: FAILED to read TID from req\n");
         return 0;
     }
 
     // Read operation type
     if (bpf_core_read(&op, sizeof(op), &req->r_op) != 0) {
-        bpf_printk("MDS PREPARE_SEND: FAILED to read operation from req\n");
+        debug_printk("MDS PREPARE_SEND: FAILED to read operation from req\n");
         return 0;
     }
 
-    bpf_printk("MDS PREPARE_SEND: SUCCESS - TID=%llu OP=0x%x\n", tid, op);
+    debug_printk("MDS PREPARE_SEND: SUCCESS - TID=%llu OP=0x%x\n", tid, op);
 
     // Extract client ID from session->s_mdsc->fsc->client
     struct ceph_mds_client *mdsc;
@@ -491,17 +499,17 @@ int trace_prepare_send_request(struct pt_regs *ctx)
         bpf_core_read(&client, sizeof(client), &fsc->client) == 0 &&
         bpf_core_read(&entity_name, sizeof(entity_name), &client->msgr.inst.name) == 0) {
         client_id = entity_name.num;
-        bpf_printk("MDS PREPARE_SEND: CLIENT_ID=%llu\n", client_id);
+        debug_printk("MDS PREPARE_SEND: CLIENT_ID=%llu\n", client_id);
     } else {
-        bpf_printk("MDS PREPARE_SEND: Failed to get CLIENT_ID\n");
+        debug_printk("MDS PREPARE_SEND: Failed to get CLIENT_ID\n");
     }
 
     // Read target MDS rank from session (now directly available)
     if (session && bpf_core_read(&mds_rank, sizeof(mds_rank), &session->s_mds) == 0) {
-        bpf_printk("MDS PREPARE_SEND: MDS_RANK=%u\n", mds_rank);
+        debug_printk("MDS PREPARE_SEND: MDS_RANK=%u\n", mds_rank);
     } else {
         mds_rank = 0;
-        bpf_printk("MDS PREPARE_SEND: Failed to get MDS rank\n");
+        debug_printk("MDS PREPARE_SEND: Failed to get MDS rank\n");
     }
 
     // Initialize the key for lookup
@@ -513,7 +521,7 @@ int trace_prepare_send_request(struct pt_regs *ctx)
     if (existing_event) {
         // This is a retry - just increment the attempts counter
         existing_event->attempts++;
-        bpf_printk("MDS PREPARE_SEND: Retry detected TID=%llu, attempts=%u\n", tid, existing_event->attempts);
+        debug_printk("MDS PREPARE_SEND: Retry detected TID=%llu, attempts=%u\n", tid, existing_event->attempts);
         return 0; // Exit early, don't re-initialize the event
     }
 
@@ -567,7 +575,7 @@ int trace_prepare_send_request(struct pt_regs *ctx)
             if (bpf_core_read_str(event->path, filename_len + 1, filename) <= 0) {
                 event->path[0] = '\0';
             }
-            bpf_printk("MDS PREPARE_SEND: dentry name='%s'\n", event->path);
+            debug_printk("MDS PREPARE_SEND: dentry name='%s'\n", event->path);
         }
     }
 
@@ -578,7 +586,7 @@ int trace_prepare_send_request(struct pt_regs *ctx)
     }
 
     // Data is already in map, no need to update
-    bpf_printk("MDS PREPARE_SEND: Stored TID=%llu CLIENT_ID=%llu\n", tid, client_id);
+    debug_printk("MDS PREPARE_SEND: Stored TID=%llu CLIENT_ID=%llu\n", tid, client_id);
 
     return 0;
 }
@@ -600,7 +608,7 @@ int trace_mds_dispatch(struct pt_regs *ctx)
         return 0; // Exit early if not a client reply
     }
 
-    bpf_printk("=== MDS DISPATCH: CLIENT_REPLY message ===\n");
+    debug_printk("=== MDS DISPATCH: CLIENT_REPLY message ===\n");
 
     struct mds_request_key key = {};
     struct mds_trace_event *event;
@@ -613,11 +621,11 @@ int trace_mds_dispatch(struct pt_regs *ctx)
     // Extract TID from message header
     struct ceph_msg_header *hdr = &msg->hdr;
     if (bpf_core_read(&tid, sizeof(tid), &hdr->tid) != 0) {
-        bpf_printk("MDS DISPATCH: Failed to read TID\n");
+        debug_printk("MDS DISPATCH: Failed to read TID\n");
         return 0;
     }
 
-    bpf_printk("MDS DISPATCH: TID=%llu\n", tid);
+    debug_printk("MDS DISPATCH: TID=%llu\n", tid);
 
     // Extract session from connection to get client ID
     struct ceph_mds_session *session;
@@ -646,11 +654,11 @@ int trace_mds_dispatch(struct pt_regs *ctx)
     // Look up the pending request - if not found, this isn't a client reply we care about
     event = bpf_map_lookup_elem(&pending_mds_requests, &key);
     if (!event) {
-        bpf_printk("MDS DISPATCH: No pending request for TID=%llu\n", tid);
+        debug_printk("MDS DISPATCH: No pending request for TID=%llu\n", tid);
         return 0; // Not tracking this request, so ignore
     }
 
-    bpf_printk("MDS DISPATCH: Found pending TID=%llu\n", tid);
+    debug_printk("MDS DISPATCH: Found pending TID=%llu\n", tid);
 
     // Now we know this is a client reply - read reply head to get safe flag and result
     struct ceph_mds_reply_head *head;
@@ -663,7 +671,7 @@ int trace_mds_dispatch(struct pt_regs *ctx)
         return 0;
     }
 
-    bpf_printk("trace_mds_handle_reply: tid=%llu safe=%u result=%d\n", tid, safe_flag, result);
+    debug_printk("trace_mds_handle_reply: tid=%llu safe=%u result=%d\n", tid, safe_flag, result);
 
     // We already have the event from the lookup above
 
@@ -689,7 +697,7 @@ int trace_mds_dispatch(struct pt_regs *ctx)
         // Remove from pending requests map
         bpf_map_delete_elem(&pending_mds_requests, &key);
 
-        bpf_printk("trace_mds_handle_reply: completed request (safe reply) tid=%llu\n", tid);
+        debug_printk("trace_mds_handle_reply: completed request (safe reply) tid=%llu\n", tid);
 
     } else {
         // UNSAFE REPLY
@@ -700,7 +708,7 @@ int trace_mds_dispatch(struct pt_regs *ctx)
         // Update the pending request but don't emit event yet - wait for safe reply
         bpf_map_update_elem(&pending_mds_requests, &key, event, BPF_EXIST);
 
-        bpf_printk("trace_mds_handle_reply: got unsafe reply, waiting for safe reply tid=%llu\n", tid);
+        debug_printk("trace_mds_handle_reply: got unsafe reply, waiting for safe reply tid=%llu\n", tid);
     }
 
     return 0;

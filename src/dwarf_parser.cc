@@ -921,10 +921,11 @@ std::string special_inlined_function_scope(const char *funcname){
 // implement the callback function handle_attr
 static int handle_attr(Dwarf_Attribute *attr, void *data) {
   (void)data;
+  if (!get_debug_mode()) return 0;
   unsigned int code = dwarf_whatattr(attr);
   unsigned int form = dwarf_whatform(attr);
   // print code name and form name
-  printf("  code: %s, form: %s\n", DwarfParser::dwarf_attr_string(code), DwarfParser::dwarf_form_string(form));
+  fprintf(stderr, "  code: %s, form: %s\n", DwarfParser::dwarf_attr_string(code), DwarfParser::dwarf_form_string(form));
   return 0;
 }
 
@@ -979,7 +980,7 @@ static int handle_function(Dwarf_Die *die, void *data) {
      return 0;
   } 
   
-  if (dwarf_getattrs(die, handle_attr, NULL, 0) != 1) {
+  if (get_debug_mode() && dwarf_getattrs(die, handle_attr, NULL, 0) != 1) {
     cerr << "dwarf_getattrs failed" << endl;
   }
 

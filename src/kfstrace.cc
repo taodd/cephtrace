@@ -23,6 +23,7 @@
 
 #include "kfstrace.skel.h"
 #include "bpf_ceph_types.h"
+#include "utils.h"
 #include "version_utils.h"
 
 #define CEPH_PG_MAX_SIZE 8
@@ -298,6 +299,7 @@ static void print_usage(const char *prog)
     printf("  -t, --timeout <s>            Set execution timeout (default: no timeout)\n");
     printf("  -m, --mode <mode>            Tracing mode: osd, mds, or all (default: mds)\n");
     printf("  -l, --latency <microseconds> Set operation latency threshold to capture (default: 0)\n");
+    printf("  -d, --debug                  Enable BPF trace_pipe debug output\n");
     printf("\nDescription:\n");
     printf("  Traces Ceph kernel client requests using kprobes.\n");
     printf("  OSD mode: Shows data requests to OSDs with latencies and operation details.\n");
@@ -329,12 +331,13 @@ int main(int argc, char **argv)
         {"timeout", required_argument, NULL, 't'},
         {"mode", required_argument, NULL, 'm'},
         {"latency", required_argument, NULL, 'l'},
+        {"debug", no_argument, NULL, 'd'},
         {NULL, 0, NULL, 0}
     };
 
     // Parse command line arguments
     int opt;
-    while ((opt = getopt_long(argc, argv, "hVt:m:l:", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hVt:m:l:d", long_options, NULL)) != -1) {
         switch (opt) {
         case 'h':
             print_usage(argv[0]);
@@ -368,6 +371,9 @@ int main(int argc, char **argv)
                 return 1;
             }
             break;
+        case 'd':
+            get_debug_mode() = true;
+            break;
         default:
             print_usage(argv[0]);
             return 1;
@@ -399,6 +405,11 @@ int main(int argc, char **argv)
     if (!skel) {
         fprintf(stderr, "Failed to open BPF skeleton\n");
         return 1;
+    }
+
+    skel->rodata->DEBUG_OUTPUT = get_debug_mode() ? 1 : 0;
+    if (get_debug_mode()) {
+        fprintf(stderr, "BPF debug output enabled (view with: cat /sys/kernel/debug/tracing/trace_pipe)\n");
     }
 
     // Load BPF program

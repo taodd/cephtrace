@@ -14,6 +14,14 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
+const volatile __u8 DEBUG_OUTPUT = 0;
+
+#define debug_printk(fmt, ...)        \
+  do {                                \
+    if (DEBUG_OUTPUT)                 \
+      bpf_printk(fmt, ##__VA_ARGS__); \
+  } while (0)
+
 /* LRU rather than plain HASH on purpose.
  *
  * An entry is inserted by uprobe_enqueue_op and deleted by a completion
@@ -111,7 +119,7 @@ static __always_inline int read_hprobe_varfield(struct pt_regs *ctx, int varid, 
     bpf_probe_read_user(dst, size, (void *)addr);
     return 0;
   }
-  bpf_printk("got NULL vf at varid %d\n", varid);
+  debug_printk("got NULL vf at varid %d\n", varid);
   return -1;
 }
 
@@ -126,7 +134,7 @@ static __always_inline int read_hprobe_utime(struct pt_regs *ctx, int varid, __u
     *nsec_dst = to_nsec(&stamp);
     return 0;
   }
-  bpf_printk("got NULL vf at varid %d\n", varid);
+  debug_printk("got NULL vf at varid %d\n", varid);
   return -1;
 }
 
@@ -198,7 +206,7 @@ int uprobe_enqueue_op(struct pt_regs *ctx) {
   __u16 op_type = 0;
   read_hprobe_varfield(ctx, varid++, &op_type, sizeof(op_type));
   if (op_type != MSG_OSD_OP && op_type != MSG_OSD_REPOP) {
-    bpf_printk("uprobe_enqueue_op got a non osdop/osdrepop %d, ignore\n", op_type);
+    debug_printk("uprobe_enqueue_op got a non osdop/osdrepop %d, ignore\n", op_type);
     return 0;
   }
 
@@ -239,11 +247,11 @@ int uprobe_enqueue_op(struct pt_regs *ctx) {
   if (existing != NULL) {
     __u64 age_ns = bpf_ktime_get_boot_ns() - existing->enqueue_stamp;
     if (age_ns < 5000000000ULL) {
-      bpf_printk("uprobe_enqueue_op: retry detected, preserving original tracking (client=%lld tid=%lld age_ns=%llu)\n",
+      debug_printk("uprobe_enqueue_op: retry detected, preserving original tracking (client=%lld tid=%lld age_ns=%llu)\n",
                  key.owner, key.tid, age_ns);
       return 0;
     }
-    bpf_printk("uprobe_enqueue_op: orphan cleanup, overwriting stale entry (client=%lld tid=%lld age_ns=%llu)\n",
+    debug_printk("uprobe_enqueue_op: orphan cleanup, overwriting stale entry (client=%lld tid=%lld age_ns=%llu)\n",
                key.owner, key.tid, age_ns);
   }
 
@@ -271,7 +279,7 @@ int uprobe_enqueue_op(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_dequeue_op(struct pt_regs *ctx) {
-  bpf_printk("Entered into uprobe_dequeue_op\n");
+  debug_printk("Entered into uprobe_dequeue_op\n");
 
   __u64 ptid = bpf_get_current_pid_tgid();
   bpf_map_delete_elem(&ptid_opk, &ptid);
@@ -283,7 +291,7 @@ int uprobe_dequeue_op(struct pt_regs *ctx) {
   __u16 op_type = 0;
   read_hprobe_varfield(ctx, varid++, &op_type, sizeof(op_type));
   if (op_type != MSG_OSD_OP && op_type != MSG_OSD_REPOP) {
-    bpf_printk("uprobe_dequeue_op got non osdop or repop type %d, ignore\n", op_type);
+    debug_printk("uprobe_dequeue_op got non osdop or repop type %d, ignore\n", op_type);
     return 0;
   }
 
@@ -293,12 +301,12 @@ int uprobe_dequeue_op(struct pt_regs *ctx) {
 
   key.pid = get_pid();
 
-  bpf_printk("Entered into uprobe_dequeue_op key owner %lld, tid %lld\n",
+  debug_printk("Entered into uprobe_dequeue_op key owner %lld, tid %lld\n",
              key.owner, key.tid);
 
   struct op_v *vp = bpf_map_lookup_elem(&ops, &key);
   if (NULL == vp) {
-    bpf_printk("uprobe_dequeue_op, no previous enqueue_op info, owner %lld, tid %lld\n", key.owner, key.tid);
+    debug_printk("uprobe_dequeue_op, no previous enqueue_op info, owner %lld, tid %lld\n", key.owner, key.tid);
     return 0;
   }
 
@@ -329,7 +337,7 @@ int uprobe_dequeue_op(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_execute_ctx(struct pt_regs *ctx) {
-  bpf_printk("Entered into uprobe_execute_ctx\n");
+  debug_printk("Entered into uprobe_execute_ctx\n");
 
   int varid = 20;
   struct op_k key;
@@ -340,14 +348,14 @@ int uprobe_execute_ctx(struct pt_regs *ctx) {
 
   key.pid = get_pid();
 
-  bpf_printk("Entered into uprobe_execute_ctx key owner %lld, tid %lld \n",
+  debug_printk("Entered into uprobe_execute_ctx key owner %lld, tid %lld \n",
              key.owner, key.tid);
 
   struct op_v *vp = bpf_map_lookup_elem(&ops, &key);
   if (NULL != vp) {
     vp->execute_ctx_stamp = bpf_ktime_get_boot_ns();
   } else {
-    bpf_printk(
+    debug_printk(
         "uprobe_execute_ctx, no previous op info, owner %lld, tid %lld\n",
         key.owner, key.tid);
     return 0;
@@ -389,7 +397,7 @@ int uprobe_execute_ctx(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_submit_transaction(struct pt_regs *ctx) {
-  bpf_printk("Entered into uprobe_submit_transaction\n");
+  debug_printk("Entered into uprobe_submit_transaction\n");
 
   __u64 ptid = bpf_get_current_pid_tgid();
   int varid = 30;
@@ -405,7 +413,7 @@ int uprobe_submit_transaction(struct pt_regs *ctx) {
 
   struct op_v *vp = bpf_map_lookup_elem(&ops, &key);
 
-  bpf_printk(
+  debug_printk(
       "Entered into uprobe_submit_transaction key owner %lld, tid %lld, op "
       "%llx\n",
       key.owner, key.tid, vp);
@@ -414,7 +422,7 @@ int uprobe_submit_transaction(struct pt_regs *ctx) {
     bpf_map_update_elem(&ptid_opk, &ptid, &key, 0);
   } else {
     bpf_map_delete_elem(&ptid_opk, &ptid);
-    bpf_printk(
+    debug_printk(
         "uprobe_submit_transaction, no previous op info, owner %lld, tid "
         "%lld\n",
         key.owner, key.tid);
@@ -425,7 +433,7 @@ int uprobe_submit_transaction(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_queue_transactions(struct pt_regs *ctx) {
   (void)ctx;
-  bpf_printk("Entered into uprobe_queue_transactions\n");
+  debug_printk("Entered into uprobe_queue_transactions\n");
   __u64 ptid = bpf_get_current_pid_tgid();
   struct op_k *key = bpf_map_lookup_elem(&ptid_opk, &ptid);
 
@@ -440,13 +448,13 @@ int uprobe_queue_transactions(struct pt_regs *ctx) {
       }
     } else {
       bpf_map_delete_elem(&ptid_opk, &ptid);
-      bpf_printk(
+      debug_printk(
           "uprobe_queue_transaction, no previous key matched owner %lld, tid "
           "%lld\n",
           key->owner, key->tid);
     }
   } else {
-    bpf_printk("uprobe_queue_transaction, no previous ptid matched %d\n", ptid);
+    debug_printk("uprobe_queue_transaction, no previous ptid matched %d\n", ptid);
   }
   return 0;
 }
@@ -454,7 +462,7 @@ int uprobe_queue_transactions(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_do_write(struct pt_regs *ctx) {
   (void)ctx;
-  bpf_printk("Entered into uprobe_do_write\n");
+  debug_printk("Entered into uprobe_do_write\n");
   __u64 ptid = bpf_get_current_pid_tgid();
   struct op_k *key = bpf_map_lookup_elem(&ptid_opk, &ptid);
   if (NULL != key) {
@@ -463,19 +471,19 @@ int uprobe_do_write(struct pt_regs *ctx) {
       if (vp->do_write_stamp == 0)
         vp->do_write_stamp = bpf_ktime_get_boot_ns();
     } else {
-      bpf_printk(
+      debug_printk(
           "uprobe_do_write, no previous key matched owner %lld, tid %lld\n",
           key->owner, key->tid);
     }
   } else {
-    bpf_printk("uprobe_do_write, no previous tid matched %d\n", ptid);
+    debug_printk("uprobe_do_write, no previous tid matched %d\n", ptid);
   }
   return 0;
 }
 
 SEC("uprobe")
 int uprobe_wctx_finish(struct pt_regs *ctx) {
-  bpf_printk("Entered into uprobe_wctx_finish\n");
+  debug_printk("Entered into uprobe_wctx_finish\n");
   __u64 ptid = bpf_get_current_pid_tgid();
   struct op_k *key = bpf_map_lookup_elem(&ptid_opk, &ptid);
   if (NULL != key) {
@@ -499,19 +507,19 @@ int uprobe_wctx_finish(struct pt_regs *ctx) {
 
       bpf_map_update_elem(&ctx_opk, &ck, &op_key, 0);
     } else {
-      bpf_printk(
+      debug_printk(
           "uprobe_wctx_finish, no previous key matched owner %lld, tid %lld\n",
           op_key.owner, op_key.tid);
     }
   } else {
-    bpf_printk("uprobe_wctx_finish, no previous tid matched %d\n", ptid);
+    debug_printk("uprobe_wctx_finish, no previous tid matched %d\n", ptid);
   }
   return 0;
 }
 
 SEC("uprobe")
 int uprobe_txc_state_proc(struct pt_regs *ctx) {
-  bpf_printk("Entered into uprobe_txc_state_proc\n");
+  debug_printk("Entered into uprobe_txc_state_proc\n");
   int varid = 70;
   __u32 seqid = 0;
   if (read_hprobe_varfield(ctx, varid++, &seqid, sizeof(seqid)) != 0) return 0;
@@ -525,7 +533,7 @@ int uprobe_txc_state_proc(struct pt_regs *ctx) {
   ck.pid = get_pid(); 
   struct op_k *key = bpf_map_lookup_elem(&ctx_opk, &ck);
   if (NULL == key) {
-    bpf_printk("uprobe_txc_state_proc got NULL key at ck %lld %lld %lld\n", ck.seqid, ck.start_stamp, ck.pid);
+    debug_printk("uprobe_txc_state_proc got NULL key at ck %lld %lld %lld\n", ck.seqid, ck.start_stamp, ck.pid);
     return 0;
   }
   __u32 state = 0;
@@ -546,16 +554,16 @@ int uprobe_txc_state_proc(struct pt_regs *ctx) {
     vp->aio_size = pending_num;
     if (pending_num == 0)
       vp->aio_done_stamp = vp->aio_submit_stamp;
-    bpf_printk("uprobe_txc_state_proc owner %lld tid %lld aio_submit_stamp = %lld", key->owner, key->tid, vp->aio_submit_stamp);
+    debug_printk("uprobe_txc_state_proc owner %lld tid %lld aio_submit_stamp = %lld", key->owner, key->tid, vp->aio_submit_stamp);
   } else if (state == 1) {  // STATE_AIO_WAIT
     vp->aio_done_stamp = bpf_ktime_get_boot_ns();
-    bpf_printk("uprobe_txc_state_proc owner %lld tid %lld aio_done_stamp = %lld", key->owner, key->tid, vp->aio_done_stamp);
+    debug_printk("uprobe_txc_state_proc owner %lld tid %lld aio_done_stamp = %lld", key->owner, key->tid, vp->aio_done_stamp);
   } else if (state == 2) {  // STATE_IO_DONE sending to kv queue
     vp->kv_submit_stamp = bpf_ktime_get_boot_ns();
-    bpf_printk("uprobe_txc_state_proc owner %lld tid %lld kv_submit_stamp = %lld", key->owner, key->tid, vp->kv_submit_stamp);
+    debug_printk("uprobe_txc_state_proc owner %lld tid %lld kv_submit_stamp = %lld", key->owner, key->tid, vp->kv_submit_stamp);
   } else if (state == 4) {  // STATE_KV_SUBMITTED
     vp->kv_committed_stamp = bpf_ktime_get_boot_ns();
-    bpf_printk("uprobe_txc_state_proc owner %lld tid %lld kv_committed_stamp = %lld", key->owner, key->tid, vp->kv_committed_stamp);
+    debug_printk("uprobe_txc_state_proc owner %lld tid %lld kv_committed_stamp = %lld", key->owner, key->tid, vp->kv_committed_stamp);
     bpf_map_delete_elem(&ctx_opk, &ck);
   }
 
@@ -564,7 +572,7 @@ int uprobe_txc_state_proc(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_log_op_stats(struct pt_regs *ctx) {
-  bpf_printk("Entered into uprobe_log_op_stats\n");
+  debug_printk("Entered into uprobe_log_op_stats\n");
   int varid = 90;
   struct op_k key;
   __builtin_memset(&key, 0, sizeof(key));
@@ -588,7 +596,7 @@ int uprobe_log_op_stats(struct pt_regs *ctx) {
     *e = *vp;
     bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
   } else {
-    bpf_printk(
+    debug_printk(
         "uprobe_log_op_stats, no previous op info, owner %lld, tid %lld\n",
         key.owner, key.tid);
   }
@@ -662,7 +670,7 @@ int uprobe_log_op_stats_v2(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_generate_subop(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into uprobe_generate_subop\n");
+  debug_printk("Entered into uprobe_generate_subop\n");
   int varid = 100;
   struct op_k key;
   __builtin_memset(&key, 0, sizeof(key));
@@ -674,7 +682,7 @@ int uprobe_generate_subop(struct pt_regs *ctx)
 
   struct op_v *vp = bpf_map_lookup_elem(&ops, &key);
   if (vp == NULL) {
-    bpf_printk("uprobe_generate_subop got NULL vp for client %lld, tid %lld\n", key.owner, key.tid);
+    debug_printk("uprobe_generate_subop got NULL vp for client %lld, tid %lld\n", key.owner, key.tid);
     return 0;
   }
 
@@ -696,7 +704,7 @@ int uprobe_generate_subop(struct pt_regs *ctx)
 SEC("uprobe")
 int uprobe_do_repop_reply(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into uprobe_do_repop_reply\n");
+  debug_printk("Entered into uprobe_do_repop_reply\n");
   int varid = 110;
   struct op_k key;
   __builtin_memset(&key, 0, sizeof(key));
@@ -717,7 +725,7 @@ int uprobe_do_repop_reply(struct pt_regs *ctx)
     else if (osdid == vp->pi.peer2)
       vp->pi.recv_stamp2 = bpf_ktime_get_boot_ns();
   } else {
-    bpf_printk("uprobe_do_repop_reply unable to get op_v for client %lld, tid %lld\n", key.owner, key.tid);  
+    debug_printk("uprobe_do_repop_reply unable to get op_v for client %lld, tid %lld\n", key.owner, key.tid);  
   }
   return 0;
 }
@@ -725,10 +733,10 @@ int uprobe_do_repop_reply(struct pt_regs *ctx)
 SEC("uprobe")
 int uprobe_mark_flag_point_string(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into mark_flag_point_string\n");
+  debug_printk("Entered into mark_flag_point_string\n");
   int varid = 120;
   __u8 flag = PT_REGS_PARM2(ctx);
-  bpf_printk("flag is %d\n", flag);
+  debug_printk("flag is %d\n", flag);
   if(!(flag & flag_delayed))
     return 0;
   struct op_k key;
@@ -764,7 +772,7 @@ int uprobe_mark_flag_point_string(struct pt_regs *ctx)
 SEC("uprobe")
 int uprobe_log_latency(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into log_latency\n");
+  debug_printk("Entered into log_latency\n");
   int varid = 130;
   struct bluestore_lat_v bsl;
   __builtin_memset(&bsl, 0, sizeof(bsl));
@@ -791,7 +799,7 @@ int uprobe_log_latency(struct pt_regs *ctx)
 SEC("uprobe")
 int uprobe_log_subop_stats(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into log_subop_stats\n");
+  debug_printk("Entered into log_subop_stats\n");
   int varid = 140;
   struct op_k key;
   __builtin_memset(&key, 0, sizeof(key));
@@ -828,7 +836,7 @@ int uprobe_log_subop_stats(struct pt_regs *ctx)
 
 SEC("uprobe")
 int uprobe_ec_submit_transaction(struct pt_regs *ctx) {
-  bpf_printk("Entered into uprobe_ec_submit_transaction\n");
+  debug_printk("Entered into uprobe_ec_submit_transaction\n");
 
   int varid = 150;
   struct op_k key;
@@ -849,7 +857,7 @@ int uprobe_ec_submit_transaction(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_txc_calc_cost(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into _tcx_calc_cost\n");
+  debug_printk("Entered into _tcx_calc_cost\n");
   __u64 ptid = bpf_get_current_pid_tgid();
   struct op_k *key = bpf_map_lookup_elem(&ptid_opk, &ptid);
   if (NULL != key) {
@@ -872,12 +880,12 @@ int uprobe_txc_calc_cost(struct pt_regs *ctx)
 
       bpf_map_update_elem(&ctx_opk, &ck, &op_key, 0);
     } else {
-      bpf_printk(
+      debug_printk(
           "txc_calc_cost, no previous key matched owner %lld, tid %lld\n",
           op_key.owner, op_key.tid);
     }
   } else {
-    bpf_printk("txc_calc_cost, no previous tid matched %d\n", ptid);
+    debug_printk("txc_calc_cost, no previous tid matched %d\n", ptid);
   }
 
   return 0;
@@ -886,7 +894,7 @@ int uprobe_txc_calc_cost(struct pt_regs *ctx)
 SEC("uprobe")
 int uprobe_repop_commit(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into repop_commit\n");
+  debug_printk("Entered into repop_commit\n");
   int varid = 170;
   struct op_k key;
   __builtin_memset(&key, 0, sizeof(key));
@@ -898,7 +906,7 @@ int uprobe_repop_commit(struct pt_regs *ctx)
 
   struct op_v *vp = bpf_map_lookup_elem(&ops, &key);
   if (NULL == vp) { 
-    bpf_printk("repop_commit got NULL val at key client %lld tid %lld\n", key.owner, key.tid);
+    debug_printk("repop_commit got NULL val at key client %lld tid %lld\n", key.owner, key.tid);
     return 0; 
   }
 
@@ -945,10 +953,10 @@ int uprobe_repop_commit(struct pt_regs *ctx)
 SEC("uprobe")
 int uprobe_mark_flag_point(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into mark_flag_point\n");
+  debug_printk("Entered into mark_flag_point\n");
   int varid = 180;
   __u8 flag = PT_REGS_PARM2(ctx);
-  bpf_printk("flag is %d\n", flag);
+  debug_printk("flag is %d\n", flag);
   if(!(flag & flag_delayed))
     return 0;
 
@@ -979,7 +987,7 @@ int uprobe_mark_flag_point(struct pt_regs *ctx)
 SEC("uprobe")
 int uprobe_log_latency_fn(struct pt_regs *ctx)
 {
-  bpf_printk("Entered into log_latency_fn\n");
+  debug_printk("Entered into log_latency_fn\n");
   int varid = 190;
   struct bluestore_lat_v bsl;
   __builtin_memset(&bsl, 0, sizeof(bsl));

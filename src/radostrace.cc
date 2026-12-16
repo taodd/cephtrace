@@ -511,6 +511,7 @@ int parse_args(int argc, char **argv) {
     {"skip-version-check", no_argument,       0, 0},
     {"list",               no_argument,       0, 0},
     {"list-embedded",      no_argument,       0, 0},
+    {"debug",              no_argument,       0, 'd'},
     {"version",            no_argument,       0, 'V'},
     {"help",               no_argument,       0, 'h'},
     {0, 0, 0, 0}
@@ -518,7 +519,7 @@ int parse_args(int argc, char **argv) {
 
   int option_index = 0;
   int opt;
-  while ((opt = getopt_long(argc, argv, ":t:j::i:o::p:Vh", long_options, &option_index)) != -1) {
+  while ((opt = getopt_long(argc, argv, ":t:j::i:o::p:Vhd", long_options, &option_index)) != -1) {
     switch (opt) {
       case 0:
         if (strcmp(long_options[option_index].name, "skip-version-check") == 0) {
@@ -561,11 +562,14 @@ int parse_args(int argc, char **argv) {
           return -1;
         }
         break;
+      case 'd':
+        get_debug_mode() = true;
+        break;
       case 'V':
         print_tool_version("radostrace");
         exit(0);
       case 'h':
-        std::cout << "Usage: " << argv[0] << " [-t <timeout seconds>] [-j [filename]] [-i <filename>] [-o [filename]] [-p <pid>] [--skip-version-check] [--list] [--list-embedded]\n";
+        std::cout << "Usage: " << argv[0] << " [-t <timeout seconds>] [-j [filename]] [-i <filename>] [-o [filename]] [-p <pid>] [-d] [--skip-version-check] [--list] [--list-embedded]\n";
         std::cout << "  -t, --timeout <seconds>    Set execution timeout in seconds\n";
         std::cout << "  -j, --export-json <file>   Export DWARF info to JSON (default: radostrace_dwarf.json)\n";
         std::cout << "  -i, --import-json <file>   Import DWARF info from JSON file\n";
@@ -574,6 +578,7 @@ int parse_args(int argc, char **argv) {
         std::cout << "  --skip-version-check       Skip version check when importing DWARF JSON (currently needed for containers)\n";
         std::cout << "  --list                     List client processes using libceph-common (PID, container, traceability, version), and exit\n";
         std::cout << "  --list-embedded            List the Ceph versions with DWARF data compiled into this binary, and exit\n";
+        std::cout << "  -d, --debug                Enable BPF trace_pipe and DWARF debug output\n";
         std::cout << "  -V, --version              Print version information and exit\n";
         std::cout << "  -h, --help                 Show this help message\n";
         exit(0);
@@ -937,6 +942,11 @@ int main(int argc, char **argv) {
     clog << "Collapsed varpaths: send op reg " << skel->rodata->SEND_OP_REG
          << ", finish op reg " << skel->rodata->FIN_OP_REG
          << ", tid+" << off[0] << " osd+" << off[2] << endl;
+  }
+
+  skel->rodata->DEBUG_OUTPUT = get_debug_mode() ? 1 : 0;
+  if (get_debug_mode()) {
+    clog << "BPF debug output enabled (view with: cat /sys/kernel/debug/tracing/trace_pipe)" << endl;
   }
 
   /* Now load the BPF program with the configured globals */
