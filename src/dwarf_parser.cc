@@ -235,59 +235,67 @@ static bool find_member_offset_in(DwarfParser *dp, Dwarf_Die parent,
                                   Dwarf_Word &offset_out,
                                   Dwarf_Die &member_type_out) {
   // (type DIE, offset of that type within the original parent)
-  std::queue<std::pair<Dwarf_Die, Dwarf_Word>> q;
-  q.push({parent, 0});
+  std::queue<std::pair<Dwarf_Die, Dwarf_Word>> base_q;
+  base_q.push({parent, 0});
 
-  while (!q.empty()) {
-    Dwarf_Die cur = q.front().first;
-    Dwarf_Word base_off = q.front().second;
-    q.pop();
+  while (!base_q.empty()) {
+    // Search the current class and its nested anonymous aggregates before
+    // falling back to base classes, matching C++ member-hiding rules.
+    std::queue<std::pair<Dwarf_Die, Dwarf_Word>> scope_q;
+    scope_q.push(base_q.front());
+    base_q.pop();
 
-    Dwarf_Die child;
-    if (dwarf_child(&cur, &child) != 0)
-      continue;
-    do {
-      int tag = dwarf_tag(&child);
-      if (tag == DW_TAG_inheritance) {
-        Dwarf_Word inh_off = 0;
-        if (!member_byte_offset(&child, inh_off))
-          continue;
-        Dwarf_Die base;
-        if (dp->dwarf_attr_die(&child, DW_AT_type, &base) == nullptr)
-          continue;
-        strip_type_wrappers(dp, &base);
-        q.push({base, base_off + inh_off});
+    while (!scope_q.empty()) {
+      Dwarf_Die cur = scope_q.front().first;
+      Dwarf_Word base_off = scope_q.front().second;
+      scope_q.pop();
+
+      Dwarf_Die child;
+      if (dwarf_child(&cur, &child) != 0)
         continue;
-      }
-      if (tag != DW_TAG_member)
-        continue;
-      const char *name = dwarf_diename(&child);
-      if (name == nullptr) {
-        // Anonymous struct/union: its members belong to the enclosing type.
-        Dwarf_Word anon_off = 0;
-        if (!member_byte_offset(&child, anon_off))
+      do {
+        int tag = dwarf_tag(&child);
+        if (tag == DW_TAG_inheritance) {
+          Dwarf_Word inh_off = 0;
+          if (!member_byte_offset(&child, inh_off))
+            continue;
+          Dwarf_Die base;
+          if (dp->dwarf_attr_die(&child, DW_AT_type, &base) == nullptr)
+            continue;
+          strip_type_wrappers(dp, &base);
+          base_q.push({base, base_off + inh_off});
           continue;
-        Dwarf_Die anon;
-        if (dp->dwarf_attr_die(&child, DW_AT_type, &anon) == nullptr)
+        }
+        if (tag != DW_TAG_member)
           continue;
-        strip_type_wrappers(dp, &anon);
-        int anon_tag = dwarf_tag(&anon);
-        if (anon_tag == DW_TAG_structure_type || anon_tag == DW_TAG_union_type ||
-            anon_tag == DW_TAG_class_type)
-          q.push({anon, base_off + anon_off});
-        continue;
-      }
-      if (member != name)
-        continue;
-      Dwarf_Word off = 0;
-      if (!member_byte_offset(&child, off))
-        return false;  // bitfield: no byte offset to report
-      offset_out = base_off + off;
-      if (dp->dwarf_attr_die(&child, DW_AT_type, &member_type_out) == nullptr)
-        return false;
-      strip_type_wrappers(dp, &member_type_out);
-      return true;
-    } while (dwarf_siblingof(&child, &child) == 0);
+        const char *name = dwarf_diename(&child);
+        if (name == nullptr) {
+          // Anonymous struct/union: its members belong to the enclosing scope.
+          Dwarf_Word anon_off = 0;
+          if (!member_byte_offset(&child, anon_off))
+            continue;
+          Dwarf_Die anon;
+          if (dp->dwarf_attr_die(&child, DW_AT_type, &anon) == nullptr)
+            continue;
+          strip_type_wrappers(dp, &anon);
+          int anon_tag = dwarf_tag(&anon);
+          if (anon_tag == DW_TAG_structure_type || anon_tag == DW_TAG_union_type ||
+              anon_tag == DW_TAG_class_type)
+            scope_q.push({anon, base_off + anon_off});
+          continue;
+        }
+        if (member != name)
+          continue;
+        Dwarf_Word off = 0;
+        if (!member_byte_offset(&child, off))
+          return false;  // bitfield: no byte offset to report
+        offset_out = base_off + off;
+        if (dp->dwarf_attr_die(&child, DW_AT_type, &member_type_out) == nullptr)
+          return false;
+        strip_type_wrappers(dp, &member_type_out);
+        return true;
+      } while (dwarf_siblingof(&child, &child) == 0);
+    }
   }
   return false;
 }
@@ -789,103 +797,113 @@ bool DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
     return true;
   };
 
-  std::queue<std::pair<Dwarf_Die, int>> die_queue;
+  std::queue<std::pair<Dwarf_Die, int>> base_queue;
   std::unordered_set<const void *> visited;
-  die_queue.push({*typedie, 0});
+  base_queue.push({*typedie, 0});
 
-  while (!die_queue.empty()) {
-    auto [cur_die, base_off] = die_queue.front();
-    die_queue.pop();
+  while (!base_queue.empty()) {
+    // Resolve the current class's direct members and its full nested anonymous
+    // struct/union closure before searching inherited base classes, matching
+    // C++ name-lookup hiding rules.
+    std::queue<std::pair<Dwarf_Die, int>> scope_queue;
+    scope_queue.push(base_queue.front());
+    base_queue.pop();
 
-    if (dwarf_peel_type(&cur_die, &cur_die) != 0) {
-      continue;
-    }
+    while (!scope_queue.empty()) {
+      auto [cur_die, base_off] = scope_queue.front();
+      scope_queue.pop();
 
-    if (dwarf_hasattr(&cur_die, DW_AT_declaration)) {
-      Dwarf_Die *resolved = resolve_typedecl(&cur_die);
-      if (resolved == nullptr) {
+      if (dwarf_peel_type(&cur_die, &cur_die) != 0) {
         continue;
       }
-      cur_die = *resolved;
-    }
-    int cur_tag = dwarf_tag(&cur_die);
 
-    if (!visited.insert(cur_die.addr).second) {
-      continue;
-    }
-
-    Dwarf_Die die;
-    if (dwarf_child(&cur_die, &die) != 0) {
-      // Empty class/base has no child DIEs; continue searching remaining bases.
-      continue;
-    }
-
-    do {
-      int tag = dwarf_tag(&die);
-      if (tag == DW_TAG_inheritance) {
-        Dwarf_Die inheritee;
-        if (!dwarf_attr_die(&die, DW_AT_type, &inheritee)) {
+      if (dwarf_hasattr(&cur_die, DW_AT_declaration)) {
+        Dwarf_Die *resolved = resolve_typedecl(&cur_die);
+        if (resolved == nullptr) {
           continue;
         }
-        int inh_off = 0;
-        if (dwarf_hasattr_integrate(&die, DW_AT_data_member_location)) {
-          if (!eval_member_location(&die, inh_off)) {
+        cur_die = *resolved;
+      }
+      int cur_tag = dwarf_tag(&cur_die);
+
+      if (!visited.insert(cur_die.addr).second) {
+        continue;
+      }
+
+      Dwarf_Die die;
+      if (dwarf_child(&cur_die, &die) != 0) {
+        // Empty class/base has no child DIEs; continue searching remaining scopes.
+        continue;
+      }
+
+      do {
+        int tag = dwarf_tag(&die);
+        if (tag == DW_TAG_inheritance) {
+          Dwarf_Die inheritee;
+          if (!dwarf_attr_die(&die, DW_AT_type, &inheritee)) {
             continue;
           }
-        } else if (dwarf_hasattr_integrate(&die, DW_AT_virtuality)) {
-          continue;
-        }
-        die_queue.push({inheritee, base_off + inh_off});
-      } else if (tag == DW_TAG_member) {
-        const char *name = dwarf_diename(&die);
-        if (name == nullptr) {
-          // Anonymous struct or union member: flatten into enclosing type.
-          int anon_off = 0;
+          int inh_off = 0;
           if (dwarf_hasattr_integrate(&die, DW_AT_data_member_location)) {
-            if (!eval_member_location(&die, anon_off)) {
+            if (!eval_member_location(&die, inh_off)) {
               continue;
             }
-          }
-          Dwarf_Die anon;
-          if (!dwarf_attr_die(&die, DW_AT_type, &anon)) {
+          } else if (dwarf_hasattr_integrate(&die, DW_AT_virtuality)) {
             continue;
           }
-          if (dwarf_peel_type(&anon, &anon) != 0) {
+          base_queue.push({inheritee, base_off + inh_off});
+        } else if (tag == DW_TAG_member) {
+          const char *name = dwarf_diename(&die);
+          if (name == nullptr) {
+            // Anonymous struct or union member: search in the current scope
+            // before falling back to base classes.
+            int anon_off = 0;
+            if (dwarf_hasattr_integrate(&die, DW_AT_data_member_location)) {
+              if (!eval_member_location(&die, anon_off)) {
+                continue;
+              }
+            }
+            Dwarf_Die anon;
+            if (!dwarf_attr_die(&die, DW_AT_type, &anon)) {
+              continue;
+            }
+            if (dwarf_peel_type(&anon, &anon) != 0) {
+              continue;
+            }
+            int anon_tag = dwarf_tag(&anon);
+            if (anon_tag == DW_TAG_structure_type ||
+                anon_tag == DW_TAG_union_type ||
+                anon_tag == DW_TAG_class_type) {
+              scope_queue.push({anon, base_off + anon_off});
+            }
             continue;
           }
-          int anon_tag = dwarf_tag(&anon);
-          if (anon_tag == DW_TAG_structure_type ||
-              anon_tag == DW_TAG_union_type ||
-              anon_tag == DW_TAG_class_type) {
-            die_queue.push({anon, base_off + anon_off});
+          if (name != member) {
+            continue;
           }
-          continue;
-        }
-        if (name != member) {
-          continue;
-        }
-        *vardie = die;
-        if (dwarf_hasattr_integrate(vardie, DW_AT_data_bit_offset) ||
-            dwarf_hasattr_integrate(vardie, DW_AT_bit_size)) {
-          cerr << "Error: unsupported bitfield member " << member << endl;
-          return false;
-        }
-        if (dwarf_hasattr_integrate(vardie, DW_AT_data_member_location)) {
-          int mem_off = 0;
-          if (!eval_member_location(vardie, mem_off)) {
-            cerr << "Error: failed to get location of attr for field " << member << endl;
+          *vardie = die;
+          if (dwarf_hasattr_integrate(vardie, DW_AT_data_bit_offset) ||
+              dwarf_hasattr_integrate(vardie, DW_AT_bit_size)) {
+            cerr << "Error: unsupported bitfield member " << member << endl;
             return false;
           }
-          offset = base_off + mem_off;
-          return true;
-        } else if (cur_tag == DW_TAG_union_type &&
-                   !dwarf_hasattr(vardie, DW_AT_declaration)) {
-          offset = base_off;
-          return true;
+          if (dwarf_hasattr_integrate(vardie, DW_AT_data_member_location)) {
+            int mem_off = 0;
+            if (!eval_member_location(vardie, mem_off)) {
+              cerr << "Error: failed to get location of attr for field " << member << endl;
+              return false;
+            }
+            offset = base_off + mem_off;
+            return true;
+          } else if (cur_tag == DW_TAG_union_type &&
+                     !dwarf_hasattr(vardie, DW_AT_declaration)) {
+            offset = base_off;
+            return true;
+          }
+          return false;
         }
-        return false;
-      }
-    } while (dwarf_siblingof(&die, &die) == 0);
+      } while (dwarf_siblingof(&die, &die) == 0);
+    }
   }
 
   cerr << "couldn't find member " << member << endl;

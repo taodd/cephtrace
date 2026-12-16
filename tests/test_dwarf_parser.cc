@@ -83,6 +83,20 @@ struct RefHandle {
   }
 };
 
+struct ShadowBase {
+  uint64_t shadowed;
+};
+
+struct ShadowDerived : ShadowBase {
+  uint64_t pad;
+  union {
+    struct {
+      uint64_t shadowed;
+    };
+    uint64_t raw;
+  };
+};
+
 struct Worker {
   volatile uint64_t sink;
 
@@ -99,7 +113,19 @@ struct Worker {
     sink = h.px->value;
     return sink;
   }
+
+  __attribute__((noinline))
+  uint64_t probe_shadow(ShadowDerived *s) {
+    asm volatile("" : "+r"(s) : : "memory");
+    sink = s->shadowed;
+    return sink;
+  }
 };
+
+extern "C" uint64_t run_shadow(ShadowDerived *s) {
+  Worker w{0};
+  return w.probe_shadow(s);
+}
 
 extern "C" uint64_t run_fixture(DerivedPayload *p) {
   Worker w{0};
@@ -286,7 +312,24 @@ int main() {
     std::cout << "  [PASS] Test 7: union bitfield rejected in DWARF v4 and v5" << std::endl;
   }
 
+  // Test 8: Nested anonymous aggregate member in derived class hides base member
+  {
+    DwarfParser::probes_t shadow_probes = {
+        {"Worker::probe_shadow", {{"s", "shadowed"}}}};
+    DwarfParser dp(shadow_probes, {"fixture.cc"});
+    dp.request_member_offset("ShadowDerived", {"shadowed"});
+    assert(dp.add_module(so_o2));
+    assert(dp.parse() == 0);
+    const auto &vfs = dp.mod_func2vf[get_basename(so_o2)]["Worker::probe_shadow"];
+    assert(vfs.size() == 1);
+    assert(vfs[0].fields.size() == 2);
+    // ShadowBase::shadowed is at +0, pad is at +8, hiding anonymous union is at +16.
+    assert(vfs[0].fields[1].offset == 16);
+    assert(dp.get_member_offset(so_o2, "ShadowDerived", {"shadowed"}) == 16);
+    std::cout << "  [PASS] Test 8: anonymous aggregate member hides inherited base member" << std::endl;
+  }
+
   run_cmd("rm -rf " + tmpdir);
-  std::cout << "ALL 7 DWARF PARSER UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
+  std::cout << "ALL 8 DWARF PARSER UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }
