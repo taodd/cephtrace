@@ -698,7 +698,9 @@ void DwarfParser::dwarf_die_type(Dwarf_Die *die, Dwarf_Die *typedie_mem) {
   attr = dwarf_attr_integrate(die, DW_AT_type, &attr_mem);
   Dwarf_Die *tmpdie = dwarf_formref_die(attr, typedie_mem);
   if (tmpdie != NULL && dwarf_tag(tmpdie) == DW_TAG_unspecified_type) {
-    cout << "detects unspecified type" << endl;
+    if (get_debug_mode()) {
+      cerr << "detects unspecified type" << endl;
+    }
   } else if (tmpdie == NULL) {
     cerr << "no type dectected" << endl;
   }
