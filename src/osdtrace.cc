@@ -233,6 +233,7 @@ __u64 threshold = 0; //in millisecond
 int timeout = -1; //in seconds
 
 volatile sig_atomic_t timeout_occurred = 0;
+volatile sig_atomic_t stop_requested = 0;
 
 
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
@@ -680,13 +681,9 @@ void report_ringbuf_drops() {
 }
 
 void signal_handler(int signum){
-  clog << "Caught signal " << signum << endl;
-  if (signum == SIGINT) {
-      if (probe_mode == OP_SINGLE_PROBE)
-          print_all_srl();
-      report_ringbuf_drops();
+  if (signum == SIGINT || signum == SIGTERM) {
+    stop_requested = 1;
   }
-  exit(signum);
 }
 
 void timeout_handler(int signum) {
@@ -1020,12 +1017,43 @@ void annotate_traceability(std::vector<OsdProcessInfo>& processes) {
   }
 }
 
+static bool parse_int_strict(const std::string &str, int &out) {
+  try {
+    size_t pos = 0;
+    int val = std::stoi(str, &pos);
+    if (pos != str.size()) return false;
+    out = val;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+static void print_usage(const char *prog, std::ostream &os) {
+  os << "Usage: " << prog << " [-s] [-l <milliseconds>] [-b] [-j <filename>] [-i <filename>] [-t <seconds>] [-a] [-p <pid1,pid2,...>] [--id <osd-id1,osd-id2,...>] [--skip-version-check] [--list] [--list-embedded]\n"
+     << "  -s                        Set probe mode to Single OP (logs PrimaryLogPG::log_op_stats only)\n"
+     << "  -l <milliseconds>         Set operation latency threshold to capture\n"
+     << "  -b                        Set probe mode to Bluestore\n"
+     << "  -j <filename>             Export DWARF info to JSON file\n"
+     << "  -i <filename>             Import DWARF info from JSON file\n"
+     << "  -t <seconds>              Set execution timeout in seconds\n"
+     << "  -a, --all                 Trace ALL traceable ceph-osd processes on the host (native and containerized)\n"
+     << "  -p <pid1,pid2,...>        Probe using Process IDs (comma-separated, mandatory for tracing containerized processes)\n"
+     << "  --id <osd-id1,osd-id2,...> Probe by OSD ID (comma-separated; resolves to PIDs via discovery)\n"
+     << "  --skip-version-check      Skip version check when importing DWARF JSON (currently needed for containers)\n"
+     << "  --list                    List active ceph-osd processes on the host, their PIDs and OSD IDs, and exit\n"
+     << "  --list-embedded           List the Ceph versions with DWARF data compiled into this binary, and exit\n"
+     << "  -V, --version             Print version information and exit\n"
+     << "  -h, --help                Show this help message\n";
+}
+
 std::set<int> process_ids;  // Support multiple PIDs (set ensures deduplication)
 std::set<int> requested_osd_ids;  // Populated by --id; resolved to PIDs in main()
 int parse_args(int argc, char **argv) {
   static struct option long_options[] = {
     {"skip-version-check", no_argument, 0, 0},
     {"version", no_argument, 0, 'V'},
+    {"help", no_argument, 0, 'h'},
     {"list", no_argument, 0, 0},
     {"list-embedded", no_argument, 0, 0},
     {"id", required_argument, 0, 0},
@@ -1038,7 +1066,7 @@ int parse_args(int argc, char **argv) {
   // it in a plain char is unsafe on platforms where char is unsigned by
   // default (the `!= -1` test can then loop forever).  Match kfstrace.
   int opt;
-  while ((opt = getopt_long(argc, argv, ":st:bj:i:l:p:Va", long_options, &option_index)) != -1) {
+  while ((opt = getopt_long(argc, argv, ":st:bj:i:l:p:Vah", long_options, &option_index)) != -1) {
     switch (opt) {
       case 0:
         // Handle long options
@@ -1052,17 +1080,16 @@ int parse_args(int argc, char **argv) {
           std::stringstream ss(optarg);
           std::string token;
           while (std::getline(ss, token, ',')) {
-            try {
-              int id = stoi(token);
-              if (id < 0) {
-                std::cerr << "Invalid --id value (must be non-negative): " << token << std::endl;
-                return -1;
-              }
-              requested_osd_ids.insert(id);
-            } catch (...) {
+            int id = 0;
+            if (!parse_int_strict(token, id)) {
               std::cerr << "Invalid --id value: " << token << std::endl;
               return -1;
             }
+            if (id < 0) {
+              std::cerr << "Invalid --id value (must be non-negative): " << token << std::endl;
+              return -1;
+            }
+            requested_osd_ids.insert(id);
           }
         }
         break;
@@ -1077,9 +1104,15 @@ int parse_args(int argc, char **argv) {
         probe_mode &= ~OP_FULL_PROBE;
         probe_mode |= OP_SINGLE_PROBE;
         break;
-      case 'l':
-        threshold = stoi(optarg);
+      case 'l': {
+        int val = 0;
+        if (!parse_int_strict(optarg, val) || val < 0) {
+          std::cerr << "Invalid latency threshold. Must be a non-negative integer.\n";
+          return -1;
+        }
+        threshold = static_cast<__u64>(val);
         break;
+      }
       case 'b':
         probe_mode |= BLUESTORE_PROBE;
         break;
@@ -1092,12 +1125,9 @@ int parse_args(int argc, char **argv) {
         json_input_file = optarg;
         break;
       case 't':
-        try {
-            timeout = stoi(optarg);
-            if (timeout <= 0) throw std::invalid_argument("Negative timeout");
-        } catch (...) {
-            std::cerr << "Invalid timeout value. Must be a positive integer.\n";
-            exit(1);
+        if (!parse_int_strict(optarg, timeout) || timeout <= 0) {
+          std::cerr << "Invalid timeout value. Must be a positive integer.\n";
+          return -1;
         }
         break;
       case 'p':
@@ -1106,64 +1136,68 @@ int parse_args(int argc, char **argv) {
           std::stringstream ss(pid_str);
           std::string token;
           while (std::getline(ss, token, ',')) {
-            try {
-              int pid = stoi(token);
-              process_ids.insert(pid);
-            } catch (...) {
+            int pid = 0;
+            if (!parse_int_strict(token, pid) || pid <= 0) {
               std::cerr << "Invalid PID value: " << token << std::endl;
               return -1;
             }
+            process_ids.insert(pid);
           }
         }
         break;
-      case '?':
       case 'h':
-        std::cout << "Usage: " << argv[0] << " [-s] [-l <milliseconds>] [-b] [-j] [-i <filename>] [-t <seconds>] [-a] [-p <pid1,pid2,...>] [--id <osd-id1,osd-id2,...>] [--skip-version-check] [--list] [--list-embedded]\n";
-        std::cout << "  -s                        Set probe mode to Single OP (logs PrimaryLogPG::log_op_stats only)\n";
-        std::cout << "  -l <milliseconds>         Set operation latency threshold to capture\n";
-        std::cout << "  -b                        Set probe mode to Bluestore\n";
-        std::cout << "  -j                        Export DWARF info to JSON file\n";
-        std::cout << "  -i <filename>             Import DWARF info from JSON file\n";
-        std::cout << "  -t <seconds>              Set execution timeout in seconds\n";
-        std::cout << "  -a, --all                 Trace ALL traceable ceph-osd processes on the host (native and containerized)\n";
-        std::cout << "  -p <pid1,pid2,...>        Probe using Process IDs (comma-separated, mandatory for tracing containerized processes)\n";
-        std::cout << "  --id <osd-id1,osd-id2,...> Probe by OSD ID (comma-separated; resolves to PIDs via discovery)\n";
-        std::cout << "  --skip-version-check      Skip version check when importing DWARF JSON (currently needed for containers)\n";
-        std::cout << "  --list                    List active ceph-osd processes on the host, their PIDs and OSD IDs, and exit\n";
-        std::cout << "  --list-embedded           List the Ceph versions with DWARF data compiled into this binary, and exit\n";
-        std::cout << "  -V, --version             Print version information and exit\n";
-        std::cout << "  -h                        Show this help message\n";
+        print_usage(argv[0], std::cout);
         exit(0);
+      case '?':
+        std::cerr << "Unknown option. Use -h or --help for usage.\n";
+        print_usage(argv[0], std::cerr);
+        return -1;
       case ':':
-        clog << "Missing arg for " << optopt << endl;
+        std::cerr << "Missing argument for option -" << static_cast<char>(optopt) << std::endl;
         return -1;
     }
+  }
+  if (optind < argc) {
+    std::cerr << "Unexpected argument: " << argv[optind]
+              << ". Use -h or --help for usage.\n";
+    return -1;
   }
   return 0;
 }
 
-void fill_map_hprobes(std::string mod_path, DwarfParser &dwarfparser, struct bpf_map *hprobes) {
+bool fill_map_hprobes(std::string mod_path, DwarfParser &dwarfparser, struct bpf_map *hprobes) {
   std::string mod_basename = get_basename(mod_path);
   auto &func2vf = dwarfparser.mod_func2vf[mod_basename];
-  for (auto x : func2vf) {
-    std::string funcname = x.first;
+  for (const auto &x : func2vf) {
+    const std::string &funcname = x.first;
     int key_idx = func_id[funcname];
-    for (auto vf : x.second) {
-      struct VarField_Kernel vfk;
+    for (const auto &vf : x.second) {
+      struct VarField_Kernel vfk = {};
       vfk.varloc = vf.varloc;
       clog << "fill_map_hprobes: "
            << "function " << funcname << " var location : register "
            << vfk.varloc.reg << " offset " << vfk.varloc.offset << " stack "
            << vfk.varloc.stack << endl;
-      vfk.size = vf.fields.size();
+      if (vf.fields.size() > std::size(vfk.fields)) {
+        cerr << "Error: variable field chain too deep for " << funcname
+             << " (" << vf.fields.size() << " > " << std::size(vfk.fields) << ")" << endl;
+        return false;
+      }
+      vfk.size = static_cast<int>(vf.fields.size());
       for (int i = 0; i < vfk.size; ++i) {
         vfk.fields[i] = vf.fields[i];
       }
-      bpf_map__update_elem(hprobes, &key_idx, sizeof(key_idx), &vfk,
-                           sizeof(vfk), 0);
+      int err = bpf_map__update_elem(hprobes, &key_idx, sizeof(key_idx), &vfk,
+                                     sizeof(vfk), 0);
+      if (err != 0) {
+        cerr << "Failed to update hprobes map for " << funcname
+             << " (key " << key_idx << "): " << strerror(-err) << endl;
+        return false;
+      }
       ++key_idx;
     }
   }
+  return true;
 }
 
 int attach_probe(struct osdtrace_bpf *skel,
@@ -1171,6 +1205,7 @@ int attach_probe(struct osdtrace_bpf *skel,
                  std::string path,
                  int process_id,
                  std::string funcname,
+                 std::vector<struct bpf_link *> &links,
                  bool is_retprobe = false,
                  int v = 0) {
   std::string path_basename = get_basename(path);
@@ -1185,19 +1220,23 @@ int attach_probe(struct osdtrace_bpf *skel,
       funcname = funcname + "_v" + std::to_string(v);
   int pid = func_progid[funcname];
 
-  std::string attach_path = (process_id == -1) ? path : "/proc/" + std::to_string(process_id) + "/root/" + path;
+  std::string attach_path = (process_id == -1) ? path : "/proc/" + std::to_string(process_id) + "/root" + path;
   struct bpf_link *ulink = bpf_program__attach_uprobe(
       *skel->skeleton->progs[pid].prog,
       is_retprobe,
       process_id,
       attach_path.c_str(), func_addr);
   if (!ulink) {
+    int err = -errno;
     if (process_id == -1)
-      cerr << "Failed to attach " << pname << " to " << funcname << endl;
+      cerr << "Failed to attach " << pname << " to " << funcname
+           << ": " << strerror(-err) << endl;
     else
-      cerr << "Failed to attach " << pname << " to " << funcname << " for PID " << process_id << endl;
-    return -errno;
+      cerr << "Failed to attach " << pname << " to " << funcname
+           << " for PID " << process_id << ": " << strerror(-err) << endl;
+    return err;
   }
+  links.push_back(ulink);
   if (process_id == -1)
     clog << pname << " " << funcname << " attached to all processes" << endl;
   else
@@ -1210,12 +1249,13 @@ int attach_probes(struct osdtrace_bpf *skel,
                   std::string path,
                   const std::set<int> &process_ids,
                   std::string funcname,
+                  std::vector<struct bpf_link *> &links,
                   bool is_retprobe = false,
                   int v = 0) {
   if (process_ids.empty())
-    return attach_probe(skel, dp, path, -1, funcname, is_retprobe, v);
+    return attach_probe(skel, dp, path, -1, funcname, links, is_retprobe, v);
   for (auto pid : process_ids) {
-    int ret = attach_probe(skel, dp, path, pid, funcname, is_retprobe, v);
+    int ret = attach_probe(skel, dp, path, pid, funcname, links, is_retprobe, v);
     if (ret < 0) return ret;
   }
   return 0;
@@ -1683,17 +1723,34 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     return 1;
   }
 
-  fill_map_hprobes(target.osd_path, dwarfparser, skel->maps.hprobes);
+  if (!fill_map_hprobes(target.osd_path, dwarfparser, skel->maps.hprobes)) {
+    return 1;
+  }
   rb_drops_fd = bpf_map__fd(skel->maps.rb_drops);
 
   clog << "BPF prog loaded" << endl;
+
+  struct LinkGuard {
+    std::vector<struct bpf_link *> links;
+    void detach_all() {
+      // Detach in reverse attach order: ATTACH_LIST attaches OSD::enqueue_op
+      // last so downstream probes are already active, so tearing down in
+      // reverse stops new ops from entering the map before downstream probes
+      // detach.
+      for (auto it = links.rbegin(); it != links.rend(); ++it) {
+        bpf_link__destroy(*it);
+      }
+      links.clear();
+    }
+    ~LinkGuard() { detach_all(); }
+  } link_guard;
 
   int attached = 0;
   for (const auto &e : ATTACH_LIST) {
     bool enabled = e.exact ? (probe_mode == e.mode) : (probe_mode & e.mode);
     if (!enabled) continue;
     if (attach_probes(skel.get(), dwarfparser, target.osd_path, target.pids,
-                      e.func, /*is_retprobe=*/false, e.v) == 0)
+                      e.func, link_guard.links, /*is_retprobe=*/false, e.v) == 0)
       ++attached;
   }
   if (attached == 0) {
@@ -1710,7 +1767,7 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
   if (!rb) {
     cerr << "failed to setup ring_buffer" << endl;
     clog << "Clean up the eBPF program" << endl;
-    return -errno;
+    return 1;
   }
 
   /* Set up timeout if provided - start counting after initialization is complete */
@@ -1722,6 +1779,11 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     std::cout << "No execution timeout set (unlimited).\n";
   }
 
+  // Install stop handlers only once polling starts so SIGINT/SIGTERM abort
+  // immediately during slow DWARF startup.
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
+
   clog << "Started to poll from ring buffer" << endl;
 
   // BPF programs submit events with BPF_RB_NO_WAKEUP, so the kernel never
@@ -1731,33 +1793,38 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
   // events.  Output latency is bounded by RINGBUF_DRAIN_INTERVAL_MS, which is
   // irrelevant for a latency tracer.
   int ret = 0;
-  while (!timeout_occurred || timeout == -1) {
+  while (!stop_requested && (!timeout_occurred || timeout == -1)) {
     ret = ring_buffer__consume(rb.get());
     if (ret < 0)
       break;
     if (ret == 0)
       usleep(RINGBUF_DRAIN_INTERVAL_MS * 1000);
   }
+  // Perform the final drain while all probes are still symmetrically attached
+  // so we never emit partial ops recorded mid-teardown (e.g. enqueue_op firing
+  // without dequeue_op, which underflows queue_lat).
   if (ret >= 0)
     ring_buffer__consume(rb.get()); // final drain
+  link_guard.detach_all();
 
   if (timeout_occurred)
     cerr << "Timeout occurred. Exiting." << endl;
-  else
+  else if (ret < 0)
     cerr << "Ring buffer consume failed: " << ret << endl;
 
   if (probe_mode == OP_SINGLE_PROBE)
     print_all_srl();
   report_ringbuf_drops();
+  fflush(stdout);
 
   clog << "Clean up the eBPF program" << endl;
   return ret < 0 ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
-  signal(SIGINT, signal_handler);
+  setvbuf(stdout, nullptr, _IOLBF, 0);
 
-  if (parse_args(argc, argv) < 0) return 0;
+  if (parse_args(argc, argv) < 0) return 1;
 
   if (list_embedded) return run_list_embedded();
   if (list_only) return run_list();
