@@ -236,13 +236,13 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     // Define field widths based on actual data
     struct FieldWidths {
         int pid = 8;
-        int client = 8; 
-        int tid = 8;
-        int pool = 6;
-        int pg = 4;
-        int acting = 18;
+        int client = 7;
+        int tid = 7;
+        int pool = 5;
+        int pg = 3;
+        int acting = 15;
         int wr = 3;
-        int size = 7;
+        int size = 8;
         int latency = 8;
     };
     
@@ -289,7 +289,10 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     ops_list << "]";
     std::string ops_str = ops_list.str();
 
-    long long latency_us = (op_v->finish_stamp - op_v->sent_stamp) / 1000;
+    uint64_t latency_us =
+        (op_v->finish_stamp >= op_v->sent_stamp)
+            ? (op_v->finish_stamp - op_v->sent_stamp) / 1000
+            : 0;
     std::string wr_str = (op_v->rw & CEPH_OSD_FLAG_WRITE) ? "W" : "R";
 
     // CSV output
@@ -316,16 +319,16 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
 
         if (csv_fp) {
             fprintf(csv_fp,
-               "%d,%lld,%lld,%lld,%s,%s,%s,%lld,%lld,%d,%s,%s,%s,%s\n",
-                op_v->pid,
-                (long long)op_v->cid,
-                (long long)op_v->tid,
-                (long long)op_v->m_pool,
+               "%u,%llu,%llu,%llu,%s,%s,%s,%llu,%llu,%d,%s,%s,%s,%s\n",
+                static_cast<unsigned>(op_v->pid),
+                static_cast<unsigned long long>(op_v->cid),
+                static_cast<unsigned long long>(op_v->tid),
+                static_cast<unsigned long long>(op_v->m_pool),
                 pgid.c_str(),
                 csv_escape(acting_str).c_str(),
                 wr_str.c_str(),
-                (long long)op_v->length,
-                (long long)latency_us,
+                static_cast<unsigned long long>(op_v->length),
+                static_cast<unsigned long long>(latency_us),
                 complete ? 1 : 0,
                 csv_escape(op_v->object_name).c_str(),
                 csv_escape(ops_str).c_str(),
@@ -339,18 +342,18 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     // Standard output
     if (firsttime) {
         // Calculate field widths based on actual data from first event
-        widths.pid = MAX(8, (int)std::to_string(op_v->pid).length() + 1);
-        widths.client = MAX(8, (int)std::to_string(op_v->cid).length() + 1);
-        widths.tid = MAX(8, (int)std::to_string(op_v->tid).length() + 1);
-        widths.pool = MAX(6, (int)std::to_string(op_v->m_pool).length() + 1);
-        widths.pg = MAX(4, (int)pgid.length() + 1);
-        widths.acting = MAX(15, (int)acting_str.length() + 1);
-        widths.wr = 4;
-        widths.size = MAX(9, (int)std::to_string(op_v->length).length() + 1);
-        widths.latency = MAX(9, (int)std::to_string(latency_us).length() + 1);
+        widths.pid = MAX(8, static_cast<int>(std::to_string(op_v->pid).length()));
+        widths.client = MAX(7, static_cast<int>(std::to_string(op_v->cid).length()));
+        widths.tid = MAX(7, static_cast<int>(std::to_string(op_v->tid).length()));
+        widths.pool = MAX(5, static_cast<int>(std::to_string(op_v->m_pool).length()));
+        widths.pg = MAX(3, static_cast<int>(pgid.length()));
+        widths.acting = MAX(15, static_cast<int>(acting_str.length()));
+        widths.wr = 3;
+        widths.size = MAX(8, static_cast<int>(std::to_string(op_v->length).length()));
+        widths.latency = MAX(8, static_cast<int>(std::to_string(latency_us).length()));
         
         // Print header using calculated widths
-        printf("%*s%*s%*s%*s%*s %*s%*s%*s%*s%11s%s\n",
+        printf("%*s %*s %*s %*s %*s %*s %*s %*s %*s %10s%s\n",
                widths.pid, "pid",
                widths.client, "client",
                widths.tid, "tid",
@@ -365,28 +368,28 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
         firsttime = false;
     }
 
-    // Format output using calculated widths
-    // Note: explicit space after pg ensures separation from acting column
-    // even when acting_str exceeds its calculated width
-    printf("%*d%*lld%*lld%*lld%*s %*s",
-           widths.pid, op_v->pid,
-           widths.client, op_v->cid,
-           widths.tid, op_v->tid,
-           widths.pool, op_v->m_pool,
+    // Format output using calculated widths with explicit spaces between columns
+    // so wider later values never fuse together.
+    printf("%*u %*llu %*llu %*llu %*s %*s %*s %*llu %*llu %10d",
+           widths.pid, static_cast<unsigned>(op_v->pid),
+           widths.client, static_cast<unsigned long long>(op_v->cid),
+           widths.tid, static_cast<unsigned long long>(op_v->tid),
+           widths.pool, static_cast<unsigned long long>(op_v->m_pool),
            widths.pg, pgid.c_str(),
-           widths.acting, acting_str.c_str());
-
-    printf("%*s%*lld%*lld%11d",
+           widths.acting, acting_str.c_str(),
            widths.wr, wr_str.c_str(),
-           widths.size, op_v->length,
-           widths.latency, latency_us, complete ? 1 : 0);
+           widths.size, static_cast<unsigned long long>(op_v->length),
+           widths.latency, static_cast<unsigned long long>(latency_us),
+           complete ? 1 : 0);
 
     // Object name and operations (no fixed width needed)
     printf("     %s ", op_v->object_name);
     printf("%s", ops_str.c_str());
 
     if (print_offset_length) {
-        printf("[%lld, %lld]\n", op_v->offset, op_v->length);
+        printf("[%llu, %llu]\n",
+               static_cast<unsigned long long>(op_v->offset),
+               static_cast<unsigned long long>(op_v->length));
     } else {
         printf("\n");
     }
