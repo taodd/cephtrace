@@ -655,31 +655,47 @@ int main(int argc, char **argv) {
   dwarfparser.request_member_offset("OSDOp", {"op", "cls", "class_len"});
   dwarfparser.request_member_offset("OSDOp", {"op", "cls", "method_len"});
 
-  // Use the new function to find library paths dynamically
+  // libceph-common.so.2 is required by every librados-based client (and is the
+  // only library containing Objecter since Tentacle). librados.so.2 and
+  // librbd.so.1 are optional: they are only needed when tracing pre-Tentacle
+  // builds where Objecter is duplicated into them, and may not be installed
+  // in minimal RGW or librados-only environments.
   std::string librbd_path = find_library_path("librbd.so.1", process_id);
   std::string librados_path = find_library_path("librados.so.2", process_id);
   std::string libceph_common_path = find_library_path("libceph-common.so.2", process_id);
 
-  if(librbd_path.empty() || librados_path.empty() || libceph_common_path.empty()) {
-    cerr << "Error: Could not find one or more required Ceph libraries:" << endl;
-    if (librbd_path.empty()) cerr << "  - librbd.so.1 not found" << endl;
-    if (librados_path.empty()) cerr << "  - librados.so.2 not found" << endl;
-    if (libceph_common_path.empty()) cerr << "  - libceph-common.so.2 not found" << endl;
+  if (libceph_common_path.empty()) {
+    cerr << "Error: Could not find required Ceph library:" << endl;
+    cerr << "  - libceph-common.so.2 not found" << endl;
     return 1;
-  } else {
-    clog << "Libraries to be traced: " << librbd_path << ", " << librados_path << ", " << libceph_common_path << endl;
   }
+
+  std::vector<std::string> rados_lib_paths;
+  if (!librados_path.empty()) rados_lib_paths.push_back(librados_path);
+  if (!librbd_path.empty()) rados_lib_paths.push_back(librbd_path);
+  rados_lib_paths.push_back(libceph_common_path);
+
+  clog << "Libraries to be traced: ";
+  for (size_t i = 0; i < rados_lib_paths.size(); ++i) {
+    if (i) clog << ", ";
+    clog << rados_lib_paths[i];
+  }
+  clog << endl;
 
   // Same rationale as osdtrace: skip the deleted-library check when we are
   // exporting JSON, since the export path intentionally wants to parse the
   // newly-upgraded on-disk binaries.
-  if (!export_json && check_library_deleted(process_id, "librados")) {
-     cerr << "Error: librados library mismatch detected!" << endl;
+  if (!export_json &&
+      (check_library_deleted(process_id, "libceph-common") ||
+       (!librados_path.empty() && check_library_deleted(process_id, "librados")))) {
+     cerr << "Error: Ceph library mismatch detected!" << endl;
      cerr << "The ceph package has been upgraded on disk, but one or more processes are still using the old version in memory." << endl;
      cerr << "Please restart the affected processes to pick up the new version." << endl;
      return 1;
    }
 
+  const std::string &version_lib_path =
+      !librados_path.empty() ? librados_path : libceph_common_path;
   std::string embedded_matched_version;
 
   if (import_json) {
@@ -690,12 +706,12 @@ int main(int argc, char **argv) {
       if (skip_version_check) {
           clog << "Skipping version check as requested" << endl;
       } else {
-          // Get version information from the primary library (librados) for comparison
-          version = get_package_version(librados_path);
+          version = get_package_version(version_lib_path);
           if (version != "unknown") {
               clog << "Current package version: " << version << endl;
           } else {
-              clog << "Could not determine current package version for librados2, exit" << endl;
+              clog << "Could not determine current package version for "
+                   << get_basename(version_lib_path) << ", exit" << endl;
               return 1;
           }
       }
@@ -730,8 +746,8 @@ int main(int argc, char **argv) {
           // Detailed match info already logged inside import_from_embedded.
       } else {
           clog << "Start to parse dwarf info" << endl;
-          dwarfparser.add_module(librbd_path);
-          dwarfparser.add_module(librados_path);
+          if (!librbd_path.empty()) dwarfparser.add_module(librbd_path);
+          if (!librados_path.empty()) dwarfparser.add_module(librados_path);
           dwarfparser.add_module(libceph_common_path);
           dwarfparser.parse();
       }
@@ -742,11 +758,12 @@ int main(int argc, char **argv) {
       if (export_json) {
           clog << "Exporting DWARF info to " << json_output_file << endl;
 
-          std::string version = get_package_version(librados_path);
+          std::string version = get_package_version(version_lib_path);
           if (version != "unknown") {
               clog << "Detected package version: " << version << endl;
           } else {
-              clog << "Could not determine package version for librados2, using 'unknown'" << endl;
+              clog << "Could not determine package version for "
+                   << get_basename(version_lib_path) << ", using 'unknown'" << endl;
           }
 
           dwarfparser.export_to_json(json_output_file, version);
@@ -781,8 +798,9 @@ int main(int argc, char **argv) {
   // sizes silently produces garbage the next time a layout moves -- the same
   // reasoning that made osdtrace resolve sizeof(OSDOp) from DWARF.  All three
   // traced libraries are searched because any of them may carry the type.
-  const std::string layout_mods[] = {libceph_common_path, librados_path,
-                                     librbd_path};
+  std::vector<std::string> layout_mods = {libceph_common_path};
+  if (!librados_path.empty()) layout_mods.push_back(librados_path);
+  if (!librbd_path.empty()) layout_mods.push_back(librbd_path);
   bool layout_ok = true;
 
   auto need_size = [&](const char *type) -> __u32 {
@@ -858,8 +876,6 @@ int main(int argc, char **argv) {
   // library carries the DWARF info -- in squid the symbol is duplicated
   // across all three with identical layouts, in tentacle only
   // libceph-common has it.
-  std::vector<std::string> rados_lib_paths = {
-      librados_path, librbd_path, libceph_common_path};
   {
     const std::vector<VarField> *send_vfs = nullptr;
     const std::vector<VarField> *fin_vfs = nullptr;
