@@ -10,16 +10,23 @@
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
 struct {
-  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __type(key, struct client_op_k);
   __type(value, struct client_op_v);
-  __uint(max_entries, 8192);
+  __uint(max_entries, 8192); // minimum; scaled with CPU count before load
 } ops SEC(".maps");
 
 struct {
   __uint(type, BPF_MAP_TYPE_RINGBUF);
   __uint(max_entries, 256 * 1024);
 } rb SEC(".maps"); // all submits use BPF_RB_NO_WAKEUP; userspace drains periodically
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, __u64);
+  __uint(max_entries, 1);
+} rb_drops SEC(".maps"); // events lost to a full ring buffer; reported at exit
 
 /* Global variables for struct offsets - set by userspace before loading */
 const volatile __u32 CEPH_OSD_OP_SIZE = 0;
@@ -59,8 +66,11 @@ const volatile __s64 OFF_OPS_SIZE = 0;
 
 static struct client_op_v zero_val = {};
 
-void initialize_value(struct client_op_k key) {
-  bpf_map_update_elem(&ops, &key, &zero_val, 0);
+static __always_inline void count_rb_drop(void) {
+  __u32 zero = 0;
+  __u64 *cnt = bpf_map_lookup_elem(&rb_drops, &zero);
+  if (cnt != NULL)
+    (*cnt)++;
 }
 
 #define READ_OP(dst, off) \
@@ -89,10 +99,30 @@ int uprobe_send_op(struct pt_regs *ctx) {
   READ_OP(key.tid, OFF_TID);
   key.cid = read_cid(ctx, SEND_THIS_REG);
 
-  initialize_value(key);
+  __u64 now = bpf_ktime_get_boot_ns();
   struct client_op_v *val = bpf_map_lookup_elem(&ops, &key);
-  if (val == NULL) {
-    return 0;
+  if (val != NULL && val->sent_stamp != 0) {
+    // Emit the prior attempt with its acting set and elapsed latency before
+    // overwriting the slot for the resent round.
+    val->finish_stamp = now;
+    val->pid = get_pid();
+    val->resent = 1;
+    struct client_op_v *e = bpf_ringbuf_reserve(&rb, sizeof(struct client_op_v), 0);
+    if (e != NULL) {
+      *e = *val;
+      bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+    } else {
+      count_rb_drop();
+    }
+    *val = zero_val;
+  } else if (val == NULL) {
+    bpf_map_update_elem(&ops, &key, &zero_val, BPF_ANY);
+    val = bpf_map_lookup_elem(&ops, &key);
+    if (val == NULL) {
+      return 0;
+    }
+  } else {
+    *val = zero_val;
   }
   val->tid = key.tid;
   val->cid = key.cid;
@@ -189,7 +219,7 @@ int uprobe_send_op(struct pt_regs *ctx) {
     }
   }
 
-  val->sent_stamp = bpf_ktime_get_boot_ns();
+  val->sent_stamp = now;
   val->pid = get_pid();
   return 0;
 }
@@ -215,6 +245,7 @@ int uprobe_finish_op(struct pt_regs *ctx) {
   // submit to ringbuf
   struct client_op_v *e = bpf_ringbuf_reserve(&rb, sizeof(struct client_op_v), 0);
   if (NULL == e) {
+    count_rb_drop();
     bpf_map_delete_elem(&ops, &key);
     return 0;
   }

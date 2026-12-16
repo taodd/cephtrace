@@ -52,6 +52,7 @@ struct client_op_v {
   __u64 finish_stamp;
   __u32 target_osd;
   __u32 pid; //process id
+  __u8 resent;
   //TODO peer OSDs
   //__u64 m_pool;
   //__u64 m_seed;

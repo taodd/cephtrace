@@ -338,20 +338,38 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     printf("%s", ops_str.c_str());
 
     if (print_offset_length) {
-        printf("[%llu, %llu]\n",
+        printf("[%llu, %llu]",
                static_cast<unsigned long long>(op_v->offset),
                static_cast<unsigned long long>(op_v->length));
-    } else {
-        printf("\n");
     }
+    if (op_v->resent) {
+        printf(" [resent]");
+    }
+    printf("\n");
 
     return 0;
 }
 
 static int handle_event(void *ctx, void *data, size_t size) {
     (void)ctx;
-    (void)size;
-    return print_event((const struct client_op_v *)data, true);
+    if (size < sizeof(struct client_op_v)) return 0;
+    const struct client_op_v *op_v = (const struct client_op_v *)data;
+    return print_event(op_v, op_v->resent == 0);
+}
+
+static void report_ringbuf_drops(struct radostrace_bpf *skel) {
+    int ncpus = libbpf_num_possible_cpus();
+    if (ncpus <= 0) return;
+    std::vector<__u64> vals(ncpus, 0);
+    __u32 zero = 0;
+    if (bpf_map__lookup_elem(skel->maps.rb_drops, &zero, sizeof(zero),
+                             vals.data(), vals.size() * sizeof(__u64), 0) != 0)
+        return;
+    __u64 total = 0;
+    for (auto v : vals) total += v;
+    if (total > 0)
+        cerr << "Warning: " << total
+             << " events were dropped because the ring buffer was full" << endl;
 }
 
 // Print every op still in the BPF ops map as an incomplete row (Complete=0),
@@ -939,6 +957,20 @@ int main(int argc, char **argv) {
          << ", tid+" << off[0] << " osd+" << off[2] << endl;
   }
 
+  {
+    int ncpus = libbpf_num_possible_cpus();
+    uint32_t lru_entries = calc_osd_lru_map_entries(ncpus);
+    if (lru_entries > bpf_map__max_entries(skel->maps.ops)) {
+      if (bpf_map__set_max_entries(skel->maps.ops, lru_entries) < 0) {
+        cerr << "Failed to resize BPF ops LRU hash map" << endl;
+        radostrace_bpf__destroy(skel);
+        return 1;
+      }
+      clog << "Scaled ops LRU hash map to " << lru_entries << " entries for "
+           << ncpus << " possible CPUs" << endl;
+    }
+  }
+
   /* Now load the BPF program with the configured globals */
   ret = radostrace_bpf__load(skel);
   if (ret) {
@@ -1021,6 +1053,7 @@ int main(int argc, char **argv) {
 
 cleanup:
   fflush(stdout);  // rows before the stderr log line when both are redirected
+  report_ringbuf_drops(skel);
   clog << "Clean up the eBPF program" << endl;
   ring_buffer__free(rb);
   radostrace_bpf__destroy(skel);
