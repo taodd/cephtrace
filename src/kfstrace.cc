@@ -13,6 +13,8 @@
 #include <linux/types.h>
 
 #include <cassert>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <iostream>
@@ -84,12 +86,25 @@ struct mds_trace_event {
 
 long long latency_threshold = 0;
 
-static volatile bool exiting = false;
+static volatile sig_atomic_t exiting = 0;
 
 static void sig_handler(int sig)
 {
     (void)sig;
-    exiting = true;
+    exiting = 1;
+}
+
+static bool parse_positive_ll(const char *str, long long *out, long long max_val)
+{
+    if (!str || *str == '\0')
+        return false;
+    errno = 0;
+    char *end = NULL;
+    long long val = strtoll(str, &end, 10);
+    if (errno != 0 || end == str || *end != '\0' || val <= 0 || val > max_val)
+        return false;
+    *out = val;
+    return true;
 }
 
 static bool check_ceph_module_loaded()
@@ -313,6 +328,8 @@ static void print_usage(const char *prog)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     struct kfstrace_bpf *skel = NULL;
     struct ring_buffer *rb = NULL;
     struct ring_buffer *mds_rb = NULL;
@@ -342,13 +359,15 @@ int main(int argc, char **argv)
         case 'V':
             print_tool_version("kfstrace");
             return 0;
-        case 't':
-            timeout_seconds = atoi(optarg);
-            if (timeout_seconds <= 0) {
+        case 't': {
+            long long val = 0;
+            if (!parse_positive_ll(optarg, &val, INT_MAX)) {
                 fprintf(stderr, "Invalid timeout value: %s\n", optarg);
                 return 1;
             }
+            timeout_seconds = static_cast<int>(val);
             break;
+        }
         case 'm':
             if (strcmp(optarg, "osd") == 0) {
                 mode = MODE_OSD;
@@ -362,8 +381,7 @@ int main(int argc, char **argv)
             }
             break;
         case 'l':
-            latency_threshold=atoll(optarg);
-            if (latency_threshold <= 0) {
+            if (!parse_positive_ll(optarg, &latency_threshold, LLONG_MAX)) {
                 fprintf(stderr, "Invalid latency value: %s\n", optarg);
                 return 1;
             }
@@ -372,6 +390,11 @@ int main(int argc, char **argv)
             print_usage(argv[0]);
             return 1;
         }
+    }
+    if (optind < argc) {
+        fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+        print_usage(argv[0]);
+        return 1;
     }
 
     signal(SIGINT, sig_handler);
@@ -479,27 +502,34 @@ int main(int argc, char **argv)
     start_time = time(NULL);
     
     // Poll for events
+    err = 0;
     while (!exiting) {
         // Poll OSD ring buffer if in OSD or ALL mode
         if (rb) {
-            err = ring_buffer__poll(rb, 100 /* timeout in ms */);
-            if (err == -EINTR) {
+            int poll_ret = ring_buffer__poll(rb, 100 /* timeout in ms */);
+            if (poll_ret == -EINTR) {
                 break;
             }
-            if (err < 0) {
-                fprintf(stderr, "Error polling OSD ring buffer: %s\n", strerror(-err));
+            if (poll_ret < 0) {
+                fprintf(stderr, "Error polling OSD ring buffer: %s\n", strerror(-poll_ret));
+                err = poll_ret;
                 break;
             }
         }
 
+        if (exiting) {
+            break;
+        }
+
         // Poll MDS ring buffer if in MDS or ALL mode
         if (mds_rb) {
-            err = ring_buffer__poll(mds_rb, 100 /* timeout in ms */);
-            if (err == -EINTR) {
+            int poll_ret = ring_buffer__poll(mds_rb, 100 /* timeout in ms */);
+            if (poll_ret == -EINTR) {
                 break;
             }
-            if (err < 0) {
-                fprintf(stderr, "Error polling MDS ring buffer: %s\n", strerror(-err));
+            if (poll_ret < 0) {
+                fprintf(stderr, "Error polling MDS ring buffer: %s\n", strerror(-poll_ret));
+                err = poll_ret;
                 break;
             }
         }
@@ -520,6 +550,7 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    fflush(stdout);
     ring_buffer__free(rb);
     ring_buffer__free(mds_rb);
     kfstrace_bpf__destroy(skel);
