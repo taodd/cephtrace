@@ -101,7 +101,7 @@ const char * ceph_osd_op_str(int opc) {
 }
 
 void signal_handler(int signum){
-  if (signum == SIGINT) {
+  if (signum == SIGINT || signum == SIGTERM) {
       got_sigint = 1;
   }
 }
@@ -642,7 +642,9 @@ int parse_args(int argc, char **argv) {
 
 
 int main(int argc, char **argv) {
-  signal(SIGINT, signal_handler); 
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
 
   if (parse_args(argc, argv) != 0) {
     return 1;
@@ -1044,7 +1046,7 @@ int main(int argc, char **argv) {
     goto cleanup;
   }
 
-  // On timeout or SIGINT the ops still in the map are printed as rows with
+  // On timeout, SIGINT, or SIGTERM the ops still in the map are printed as rows with
   // Complete=0; nothing else is written to stdout so the event stream stays
   // clean for consumers.
   if (timeout_occurred || got_sigint) {
