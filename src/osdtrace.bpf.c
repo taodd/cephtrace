@@ -157,7 +157,7 @@ static __always_inline void capture_decoded_osd_ops(
     bpf_probe_read_user(&opcode, sizeof(opcode), (void *)op_addr);
     vp->detail_ops[i] = opcode;
 
-    if (ceph_osd_op_call(opcode)) {
+    if (ceph_osd_op_call(opcode) && CEPH_OSD_OP_BUFFER_CARRIAGE_OFFSET >= 16) {
       __builtin_memset(&vp->cls_ops[i], 0, sizeof(vp->cls_ops[i]));
       __u8 cls_len = 0;
       __u8 method_len = 0;
@@ -166,24 +166,29 @@ static __always_inline void capture_decoded_osd_ops(
       bpf_probe_read_user(&method_len, sizeof(method_len),
                           (void *)(op_addr + CEPH_OSD_OP_CLS_METHOD_OFFSET));
 
+      __u64 head_addr = op_addr + CEPH_OSD_OP_BUFFER_CARRIAGE_OFFSET - 16;
       __u64 node = 0;
-      bpf_probe_read_user(&node, sizeof(node),
-                          (void *)(op_addr + CEPH_OSD_OP_BUFFER_CARRIAGE_OFFSET - 16));
+      bpf_probe_read_user(&node, sizeof(node), (void *)head_addr);
+      if (node != head_addr) {
+        __u64 raw = 0;
+        __u32 off = 0;
+        bpf_probe_read_user(&raw, sizeof(raw), (void *)(node + 8));
+        bpf_probe_read_user(&off, sizeof(off), (void *)(node + 16));
 
-      __u64 raw = 0;
-      __u32 off = 0;
-      bpf_probe_read_user(&raw, sizeof(raw), (void *)(node + 8));
-      bpf_probe_read_user(&off, sizeof(off), (void *)(node + 16));
+        __u64 data = 0;
+        bpf_probe_read_user(&data, sizeof(data), (void *)(raw + 32));
 
-      __u64 data = 0;
-      bpf_probe_read_user(&data, sizeof(data), (void *)(raw + 32));
-
-      __u64 str_start = data + off;
-      __u8 clen = cls_len & 15;
-      __u8 mlen = method_len & 31;
-      bpf_probe_read_user(vp->cls_ops[i].cls_name, clen, (void *)str_start);
-      bpf_probe_read_user(vp->cls_ops[i].method_name, mlen,
-                          (void *)(str_start + cls_len));
+        __u64 str_start = data + off;
+        __u8 clen = cls_len;
+        if (clen > sizeof(vp->cls_ops[i].cls_name) - 1)
+          clen = sizeof(vp->cls_ops[i].cls_name) - 1;
+        __u8 mlen = method_len;
+        if (mlen > sizeof(vp->cls_ops[i].method_name) - 1)
+          mlen = sizeof(vp->cls_ops[i].method_name) - 1;
+        bpf_probe_read_user(vp->cls_ops[i].cls_name, clen, (void *)str_start);
+        bpf_probe_read_user(vp->cls_ops[i].method_name, mlen,
+                            (void *)(str_start + cls_len));
+      }
     }
     vp->detail_ops_captured++;
   }

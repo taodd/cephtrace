@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <fstream>
@@ -552,7 +553,13 @@ std::string format_detail_ops(const osd_op_t& op, bool transaction_ops) {
     __u32 opcode = op.detail_ops[i];
     if (!transaction_ops && ceph_osd_op_call(opcode) && i < MAX_DETAIL_OPS &&
         op.cls_ops[i].cls_name[0] != '\0') {
-      out << "call(" << op.cls_ops[i].cls_name << "." << op.cls_ops[i].method_name << ")";
+      std::string_view cls_name(
+          op.cls_ops[i].cls_name,
+          strnlen(op.cls_ops[i].cls_name, sizeof(op.cls_ops[i].cls_name)));
+      std::string_view method_name(
+          op.cls_ops[i].method_name,
+          strnlen(op.cls_ops[i].method_name, sizeof(op.cls_ops[i].method_name)));
+      out << "call(" << cls_name << "." << method_name << ")";
     } else {
       const char *name = transaction_ops
                              ? objectstore_txn_op_str(opcode)
@@ -1645,7 +1652,7 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
                                               {"op", "cls", "class_len"});
   int method_off = dwarfparser.get_member_offset(target.osd_path, "OSDOp",
                                                  {"op", "cls", "method_len"});
-  if (carriage_off >= 0 && cls_off >= 0 && method_off >= 0) {
+  if (carriage_off >= 16 && cls_off >= 0 && method_off >= 0) {
     skel->rodata->CEPH_OSD_OP_BUFFER_CARRIAGE_OFFSET = carriage_off;
     skel->rodata->CEPH_OSD_OP_CLS_CLASS_OFFSET = cls_off;
     skel->rodata->CEPH_OSD_OP_CLS_METHOD_OFFSET = method_off;
