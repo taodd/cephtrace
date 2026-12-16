@@ -278,14 +278,24 @@ static std::string search_library_dirs(const std::string& lib_name,
         "/lib64",
         "/lib64/ceph",
         "/usr/lib",
+        "/usr/lib/ceph",
         "/usr/lib64",
         "/usr/lib64/ceph",
+#if defined(__aarch64__)
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu/ceph",
+        "/snap/microceph/current/lib/aarch64-linux-gnu",
+        "/snap/microceph/current/lib/aarch64-linux-gnu/ceph",
+#elif defined(__x86_64__)
         "/lib/x86_64-linux-gnu",
         "/usr/lib/x86_64-linux-gnu",
         "/usr/lib/x86_64-linux-gnu/ceph",
-        "/usr/local/lib",
         "/snap/microceph/current/lib/x86_64-linux-gnu",
-        "/snap/microceph/current/lib/x86_64-linux-gnu/ceph"
+        "/snap/microceph/current/lib/x86_64-linux-gnu/ceph",
+#endif
+        "/usr/local/lib",
+        "/usr/local/lib/ceph"
     };
 
     // Try different possible filenames for the library

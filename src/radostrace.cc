@@ -53,13 +53,6 @@ func_id_t func_id = {
 };
 
 
-std::map<std::string, int> func_progid = {
-      {"Objecter::_send_op", 0},
-      {"Objecter::_finish_op", 1}
-
-};
-
-
 DwarfParser::probes_t rados_probes = {
       {"Objecter::_send_op",
        {{"op", "tid"},
@@ -101,7 +94,7 @@ const char * ceph_osd_op_str(int opc) {
 }
 
 void signal_handler(int signum){
-  if (signum == SIGINT) {
+  if (signum == SIGINT || signum == SIGTERM) {
       got_sigint = 1;
   }
 }
@@ -118,12 +111,11 @@ static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
   return vfprintf(stderr, format, args);
 }
 
-int attach_uprobe(struct radostrace_bpf *skel,
-	           DwarfParser &dp,
-	           std::string path,
-		   std::string funcname,
-		   int process_id = -1,
-		   int v = 0) {
+int attach_uprobe(struct bpf_program *prog,
+                  DwarfParser &dp,
+                  const std::string &path,
+                  const std::string &funcname,
+                  int process_id = -1) {
 
   std::string pid_path = path;
   if (process_id != -1) {
@@ -137,63 +129,22 @@ int attach_uprobe(struct radostrace_bpf *skel,
     cerr << "Warning: func_addr is zero for " << funcname << " in " << path << ", skipping uprobe" << endl;
     return -1;
   }
-  if (v > 0)
-      funcname = funcname + "_v" + std::to_string(v);
-  int prog_id = func_progid[funcname];
   struct bpf_link *ulink = bpf_program__attach_uprobe(
-      *skel->skeleton->progs[prog_id].prog,
+      prog,
       false /* not uretprobe */,
       process_id,  // Use the specified process ID
       pid_path.c_str(), func_addr);
   if (!ulink) {
-    cerr << "Failed to attach uprobe to " << funcname << endl;
-    return -errno;
+    int err = -errno;
+    cerr << "Failed to attach uprobe to " << funcname << ": "
+         << strerror(-err) << endl;
+    return err;
   }
 
   if (process_id > 0) {
     clog << "uprobe " << funcname << " attached to process " << process_id << endl;
   } else {
     clog << "uprobe " << funcname << " attached to all processes" << endl;
-  }
-  return 0;
-}
-
-int attach_retuprobe(struct radostrace_bpf *skel,
-	           DwarfParser &dp,
-	           std::string path,
-		   std::string funcname,
-		   int process_id = -1,
-		   int v = 0) {
-
-  std::string pid_path = path;
-  if (process_id != -1) {
-    pid_path = "/proc/" + std::to_string(process_id) + "/root" + path;
-  }
-
-  std::string path_basename = get_basename(path);
-  auto &func2pc = dp.mod_func2pc[path_basename];
-  size_t func_addr = func2pc[funcname];
-  if (func_addr == 0) {
-    cerr << "Warning: func_addr is zero for " << funcname << " in " << path << ", skipping uretprobe" << endl;
-    return -1;
-  }
-  if (v > 0)
-      funcname = funcname + "_v" + std::to_string(v);
-  int prog_id = func_progid[funcname];
-  struct bpf_link *ulink = bpf_program__attach_uprobe(
-      *skel->skeleton->progs[prog_id].prog,
-      true /* uretprobe */,
-      process_id,  // Use the specified process ID
-      pid_path.c_str(), func_addr);
-  if (!ulink) {
-    cerr << "Failed to attach uretprobe to " << funcname << endl;
-    return -errno;
-  }
-
-  if (process_id > 0) {
-    clog << "uretprobe " << funcname << " attached to process " << process_id << endl;
-  } else {
-    clog << "uretprobe " << funcname << " attached to all processes" << endl;
   }
   return 0;
 }
@@ -236,13 +187,13 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     // Define field widths based on actual data
     struct FieldWidths {
         int pid = 8;
-        int client = 8; 
-        int tid = 8;
-        int pool = 6;
-        int pg = 4;
-        int acting = 18;
+        int client = 7;
+        int tid = 7;
+        int pool = 5;
+        int pg = 3;
+        int acting = 15;
         int wr = 3;
-        int size = 7;
+        int size = 8;
         int latency = 8;
     };
     
@@ -289,7 +240,10 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     ops_list << "]";
     std::string ops_str = ops_list.str();
 
-    long long latency_us = (op_v->finish_stamp - op_v->sent_stamp) / 1000;
+    uint64_t latency_us =
+        (op_v->finish_stamp >= op_v->sent_stamp)
+            ? (op_v->finish_stamp - op_v->sent_stamp) / 1000
+            : 0;
     std::string wr_str = (op_v->rw & CEPH_OSD_FLAG_WRITE) ? "W" : "R";
 
     // CSV output
@@ -316,16 +270,16 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
 
         if (csv_fp) {
             fprintf(csv_fp,
-               "%d,%lld,%lld,%lld,%s,%s,%s,%lld,%lld,%d,%s,%s,%s,%s\n",
-                op_v->pid,
-                (long long)op_v->cid,
-                (long long)op_v->tid,
-                (long long)op_v->m_pool,
+               "%u,%llu,%llu,%llu,%s,%s,%s,%llu,%llu,%d,%s,%s,%s,%s\n",
+                static_cast<unsigned>(op_v->pid),
+                static_cast<unsigned long long>(op_v->cid),
+                static_cast<unsigned long long>(op_v->tid),
+                static_cast<unsigned long long>(op_v->m_pool),
                 pgid.c_str(),
                 csv_escape(acting_str).c_str(),
                 wr_str.c_str(),
-                (long long)op_v->length,
-                (long long)latency_us,
+                static_cast<unsigned long long>(op_v->length),
+                static_cast<unsigned long long>(latency_us),
                 complete ? 1 : 0,
                 csv_escape(op_v->object_name).c_str(),
                 csv_escape(ops_str).c_str(),
@@ -339,18 +293,18 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     // Standard output
     if (firsttime) {
         // Calculate field widths based on actual data from first event
-        widths.pid = MAX(8, (int)std::to_string(op_v->pid).length() + 1);
-        widths.client = MAX(8, (int)std::to_string(op_v->cid).length() + 1);
-        widths.tid = MAX(8, (int)std::to_string(op_v->tid).length() + 1);
-        widths.pool = MAX(6, (int)std::to_string(op_v->m_pool).length() + 1);
-        widths.pg = MAX(4, (int)pgid.length() + 1);
-        widths.acting = MAX(15, (int)acting_str.length() + 1);
-        widths.wr = 4;
-        widths.size = MAX(9, (int)std::to_string(op_v->length).length() + 1);
-        widths.latency = MAX(9, (int)std::to_string(latency_us).length() + 1);
+        widths.pid = MAX(8, static_cast<int>(std::to_string(op_v->pid).length()));
+        widths.client = MAX(7, static_cast<int>(std::to_string(op_v->cid).length()));
+        widths.tid = MAX(7, static_cast<int>(std::to_string(op_v->tid).length()));
+        widths.pool = MAX(5, static_cast<int>(std::to_string(op_v->m_pool).length()));
+        widths.pg = MAX(3, static_cast<int>(pgid.length()));
+        widths.acting = MAX(15, static_cast<int>(acting_str.length()));
+        widths.wr = 3;
+        widths.size = MAX(8, static_cast<int>(std::to_string(op_v->length).length()));
+        widths.latency = MAX(8, static_cast<int>(std::to_string(latency_us).length()));
         
         // Print header using calculated widths
-        printf("%*s%*s%*s%*s%*s %*s%*s%*s%*s%11s%s\n",
+        printf("%*s %*s %*s %*s %*s %*s %*s %*s %*s %10s%s\n",
                widths.pid, "pid",
                widths.client, "client",
                widths.tid, "tid",
@@ -365,28 +319,28 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
         firsttime = false;
     }
 
-    // Format output using calculated widths
-    // Note: explicit space after pg ensures separation from acting column
-    // even when acting_str exceeds its calculated width
-    printf("%*d%*lld%*lld%*lld%*s %*s",
-           widths.pid, op_v->pid,
-           widths.client, op_v->cid,
-           widths.tid, op_v->tid,
-           widths.pool, op_v->m_pool,
+    // Format output using calculated widths with explicit spaces between columns
+    // so wider later values never fuse together.
+    printf("%*u %*llu %*llu %*llu %*s %*s %*s %*llu %*llu %10d",
+           widths.pid, static_cast<unsigned>(op_v->pid),
+           widths.client, static_cast<unsigned long long>(op_v->cid),
+           widths.tid, static_cast<unsigned long long>(op_v->tid),
+           widths.pool, static_cast<unsigned long long>(op_v->m_pool),
            widths.pg, pgid.c_str(),
-           widths.acting, acting_str.c_str());
-
-    printf("%*s%*lld%*lld%11d",
+           widths.acting, acting_str.c_str(),
            widths.wr, wr_str.c_str(),
-           widths.size, op_v->length,
-           widths.latency, latency_us, complete ? 1 : 0);
+           widths.size, static_cast<unsigned long long>(op_v->length),
+           widths.latency, static_cast<unsigned long long>(latency_us),
+           complete ? 1 : 0);
 
     // Object name and operations (no fixed width needed)
     printf("     %s ", op_v->object_name);
     printf("%s", ops_str.c_str());
 
     if (print_offset_length) {
-        printf("[%lld, %lld]\n", op_v->offset, op_v->length);
+        printf("[%llu, %llu]\n",
+               static_cast<unsigned long long>(op_v->offset),
+               static_cast<unsigned long long>(op_v->length));
     } else {
         printf("\n");
     }
@@ -533,6 +487,20 @@ std::string json_output_file = "radostrace_dwarf.json";
 std::string json_input_file;
 int process_id = -1;  // Default to -1 (all processes)
 
+static bool parse_positive_int(const std::string& str, int& out) {
+  try {
+    size_t pos = 0;
+    int val = std::stoi(str, &pos);
+    if (pos != str.size() || val <= 0) {
+      return false;
+    }
+    out = val;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int parse_args(int argc, char **argv) {
   static struct option long_options[] = {
     {"timeout",            required_argument, 0, 't'},
@@ -562,10 +530,7 @@ int parse_args(int argc, char **argv) {
         }
         break;
       case 't':
-        try {
-          timeout = std::stoi(optarg);
-          if (timeout <= 0) throw std::invalid_argument("Negative timeout");
-        } catch (...) {
+        if (!parse_positive_int(optarg, timeout)) {
           std::cerr << "Invalid timeout value. Must be a positive integer.\n";
           return -1;
         }
@@ -591,10 +556,7 @@ int parse_args(int argc, char **argv) {
         }
         break;
       case 'p':
-        try {
-          process_id = std::stoi(optarg);
-          if (process_id <= 0) throw std::invalid_argument("Invalid PID");
-        } catch (...) {
+        if (!parse_positive_int(optarg, process_id)) {
           std::cerr << "Invalid process ID. Must be a positive integer.\n";
           return -1;
         }
@@ -624,12 +586,17 @@ int parse_args(int argc, char **argv) {
         return -1;
     }
   }
+  if (optind < argc) {
+    std::cerr << "Unexpected argument: " << argv[optind]
+              << ". Use -h or --help for usage.\n";
+    return -1;
+  }
   return 0;
 }
 
 
 int main(int argc, char **argv) {
-  signal(SIGINT, signal_handler); 
+  setvbuf(stdout, nullptr, _IOLBF, 0);
 
   if (parse_args(argc, argv) != 0) {
     return 1;
@@ -988,8 +955,8 @@ int main(int argc, char **argv) {
   // three libs, tentacle (Objecter only in libceph-common) would attach
   // nothing and silently produce zero trace rows.
   for (const auto& p : rados_lib_paths) {
-    attach_uprobe(skel, dwarfparser, p, "Objecter::_send_op", process_id);
-    attach_uprobe(skel, dwarfparser, p, "Objecter::_finish_op", process_id);
+    attach_uprobe(skel->progs.uprobe_send_op, dwarfparser, p, "Objecter::_send_op", process_id);
+    attach_uprobe(skel->progs.uprobe_finish_op, dwarfparser, p, "Objecter::_finish_op", process_id);
   }
 
   clog << "New a ring buffer" << endl;
@@ -1009,6 +976,11 @@ int main(int argc, char **argv) {
   } else {
       std::cout << "No execution timeout set (unlimited).\n";
   }
+
+  // Install stop handlers only once polling starts so SIGINT/SIGTERM abort
+  // immediately during slow DWARF startup.
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
 
   clog << "Started to poll from ring buffer" << endl;
 
@@ -1031,7 +1003,7 @@ int main(int argc, char **argv) {
     goto cleanup;
   }
 
-  // On timeout or SIGINT the ops still in the map are printed as rows with
+  // On timeout, SIGINT, or SIGTERM the ops still in the map are printed as rows with
   // Complete=0; nothing else is written to stdout so the event stream stays
   // clean for consumers.
   if (timeout_occurred || got_sigint) {
