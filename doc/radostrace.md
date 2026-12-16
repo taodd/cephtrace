@@ -130,8 +130,9 @@ sudo ./radostrace -t 60
 sudo ./radostrace -p 12345 -o events.csv
 ```
 The CSV has the same columns as the terminal output, with `object[ops]` split
-into `object`, `ops`, `offset` and `length`:
-`pid,client,tid,pool,pg,acting,WR,size,latency,Complete,object,ops,offset,length`.
+into `object`, `ops`, `offset` and `length`, plus a `resent` flag (`1` for a
+superseded attempt that was resent, `0` otherwise):
+`pid,client,tid,pool,pg,acting,WR,size,latency,Complete,object,ops,offset,length,resent`.
 
 #### Use DWARF JSON file
 ```bash
@@ -186,8 +187,8 @@ Each row represents one I/O operation sent from the client to the Ceph cluster:
 | **acting** | OSD acting set | [1,11,121,77,0] | OSDs handling this PG (primary first) |
 | **w/r** | Operation type | R or W | Read (R) or Write (W) |
 | **size** | Operation size in bytes | 4096 | Data size being read/written (0 for metadata ops) |
-| **latency** | Operation latency | 1240 | End-to-end latency in microseconds (μs). For an incomplete op (Complete=0) this is how long the op had been outstanding when tracing stopped |
-| **Complete** | Reply seen | 1 or 0 | 1: the reply arrived while tracing. 0: the op was still in flight when radostrace stopped (Ctrl-C or `-t` timeout); see [Incomplete Operations](#incomplete-operations) |
+| **latency** | Attempt latency | 1240 | Per-attempt latency in microseconds (μs). For `Complete=1` this is send-to-reply time for the completing attempt; for a resent attempt (`Complete=0`, `[resent]`) this is how long the prior attempt waited before being resent; for an op still in flight at shutdown (`Complete=0`, no `[resent]`) this is how long the current attempt had been outstanding when tracing stopped |
+| **Complete** | Reply seen | 1 or 0 | 1: the reply arrived while tracing. 0: either the attempt was superseded by a resend (marked with `[resent]` on stdout and `resent=1` in CSV) or the op was still in flight when radostrace stopped (Ctrl-C or `-t` timeout, `resent=0`); see [Incomplete Operations](#incomplete-operations) |
 | **object** | Object name and operations | rbd_data....[read][0, 4096] | Object name, operation type, offset, length. Up to 3 ops are listed; a request carrying more ends with a truncation count, e.g. `[create setxattr setxattr ...+9]` |
 
 ### Understanding the Output
@@ -204,16 +205,26 @@ Operations with size 0 are typically metadata operations:
 - `create` - Object creation
 
 #### Incomplete Operations
-Every row printed while tracing runs has `Complete=1`: the row is emitted when
-the reply arrives. When radostrace stops, on Ctrl-C or when the `-t` timeout
-expires, it prints one more row for every op that was sent but has not been
-answered yet, with `Complete=0` and `latency` set to how long the op has been
-outstanding so far.
+Normally, completed rows printed while tracing runs have `Complete=1`, emitted
+when the reply arrives. Two situations produce rows with `Complete=0`:
 
-On a healthy cluster these are just the client's queue depth worth of
-in-flight ops, with latencies similar to the completed rows. An op that has
-been outstanding for seconds is stuck somewhere; its `acting` set tells you
-which OSDs to look at:
+1. **Resent attempts (emitted while tracing):** If the client resends an
+   in-flight `(client, tid)` (for example across a PG peering interval or OSD
+   change), radostrace immediately emits the superseded attempt with
+   `Complete=0`, `latency` set to how long that attempt waited before the
+   resend, and a trailing `[resent]` marker on stdout (`resent=1` in CSV). The
+   retried attempt is then tracked fresh and emits its own `Complete=1` row
+   once answered (or a shutdown-time `Complete=0` row if still outstanding).
+2. **In-flight ops at shutdown:** When radostrace stops, on Ctrl-C or when the
+   `-t` timeout expires, it prints one row for every op that was sent but has
+   not been answered yet, with `Complete=0` (without `[resent]`; `resent=0` in
+   CSV) and `latency` set to how long the current attempt has been outstanding
+   so far.
+
+On a healthy cluster, shutdown-time `Complete=0` rows are just the client's
+queue depth worth of in-flight ops, with latencies similar to the completed
+rows. An op that has been outstanding for seconds is stuck somewhere; its
+`acting` set tells you which OSDs to look at:
 
 ```
      pid  client     tid  pool  pg     acting     w/r    size  latency   Complete     object[ops][offset,length]
@@ -221,8 +232,10 @@ which OSDs to look at:
    19015   34206  421813     2  1c     [0,1,2]      W     4096  3025218          0     rbd_data.374de3730ad0.0000000000000043[write ][0, 4096]
 ```
 
-Nothing but rows is written to stdout, so `grep ' 0     '`-style filtering
-or the CSV `Complete` column can be used to pick these out.
+Nothing but rows is written to stdout, so `grep ' 0     '` combined with
+`grep -v '\[resent\]'` (or filtering `Complete == 0` and `resent == 0` in CSV)
+isolates ops still outstanding at shutdown, while `grep '\[resent\]'` (or
+`resent == 1` in CSV) selects superseded retry attempts.
 
 #### Acting Set
 The first OSD in the acting set is the **primary OSD**. The client sends all operations to the primary, which then coordinates with replicas.

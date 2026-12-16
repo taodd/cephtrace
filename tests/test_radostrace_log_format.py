@@ -6,6 +6,10 @@ import analyze_radostrace_output  # pylint: disable=E0401
 
 
 SPACE_ROW = "123 456 789 1 ab [1,5,8] W 4096 1500\n"
+RESENT_ROW = (
+    "123 456 789 1 ab [1,5,8] W 4096 1500 0 "
+    "rbd_data.1.0 [write][0, 4096] [resent]\n"
+)
 CSV_ROW = '123,456,789,1,ab,"[1,5,8]",W,4096,1500\n'
 
 
@@ -13,8 +17,14 @@ CSV_ROW = '123,456,789,1,ab,"[1,5,8]",W,4096,1500\n'
     "preamble,row",
     [
         ("", SPACE_ROW),
+        ("", RESENT_ROW),
         ("", CSV_ROW),
         ("pid client tid pool pg acting WR size latency\n", SPACE_ROW),
+        (
+            "pid client tid pool pg acting WR size latency Complete"
+            "     object[ops]\n",
+            RESENT_ROW,
+        ),
         ("pid,client,tid,pool,pg,acting,WR,size,latency\n", CSV_ROW),
         ("\n", SPACE_ROW),
         ("\n", CSV_ROW),
