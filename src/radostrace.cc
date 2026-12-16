@@ -533,6 +533,20 @@ std::string json_output_file = "radostrace_dwarf.json";
 std::string json_input_file;
 int process_id = -1;  // Default to -1 (all processes)
 
+static bool parse_positive_int(const std::string& str, int& out) {
+  try {
+    size_t pos = 0;
+    int val = std::stoi(str, &pos);
+    if (pos != str.size() || val <= 0) {
+      return false;
+    }
+    out = val;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int parse_args(int argc, char **argv) {
   static struct option long_options[] = {
     {"timeout",            required_argument, 0, 't'},
@@ -562,10 +576,7 @@ int parse_args(int argc, char **argv) {
         }
         break;
       case 't':
-        try {
-          timeout = std::stoi(optarg);
-          if (timeout <= 0) throw std::invalid_argument("Negative timeout");
-        } catch (...) {
+        if (!parse_positive_int(optarg, timeout)) {
           std::cerr << "Invalid timeout value. Must be a positive integer.\n";
           return -1;
         }
@@ -591,10 +602,7 @@ int parse_args(int argc, char **argv) {
         }
         break;
       case 'p':
-        try {
-          process_id = std::stoi(optarg);
-          if (process_id <= 0) throw std::invalid_argument("Invalid PID");
-        } catch (...) {
+        if (!parse_positive_int(optarg, process_id)) {
           std::cerr << "Invalid process ID. Must be a positive integer.\n";
           return -1;
         }
@@ -623,6 +631,11 @@ int parse_args(int argc, char **argv) {
         std::cerr << "Unknown option. Use -h or --help for usage.\n";
         return -1;
     }
+  }
+  if (optind < argc) {
+    std::cerr << "Unexpected argument: " << argv[optind]
+              << ". Use -h or --help for usage.\n";
+    return -1;
   }
   return 0;
 }
