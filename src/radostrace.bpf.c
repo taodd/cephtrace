@@ -9,14 +9,6 @@
 #include "bpf_utils.h"
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-const volatile __u8 DEBUG_OUTPUT = 0;
-
-#define debug_printk(fmt, ...)        \
-  do {                                \
-    if (DEBUG_OUTPUT)                 \
-      bpf_printk(fmt, ##__VA_ARGS__); \
-  } while (0)
-
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __type(key, struct client_op_k);

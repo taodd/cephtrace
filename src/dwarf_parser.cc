@@ -683,11 +683,13 @@ bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
     return false;
   }
 
-  if (bcnt > 1) {
-    cout << "Found more than 1 prologue for function " << funcname << endl;
+  if (bcnt > 1 && get_debug_mode()) {
+    cerr << "Found more than 1 prologue for function " << funcname << endl;
   }
   pc = bkpts[0];
-  cout << "prologue is " << pc << endl;
+  if (get_debug_mode()) {
+    cerr << "prologue is " << pc << endl;
+  }
   return true;
 }
 

@@ -14,14 +14,6 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
-const volatile __u8 DEBUG_OUTPUT = 0;
-
-#define debug_printk(fmt, ...)        \
-  do {                                \
-    if (DEBUG_OUTPUT)                 \
-      bpf_printk(fmt, ##__VA_ARGS__); \
-  } while (0)
-
 /* LRU rather than plain HASH on purpose.
  *
  * An entry is inserted by uprobe_enqueue_op and deleted by a completion
