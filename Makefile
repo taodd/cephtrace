@@ -83,7 +83,7 @@ all: $(OSDTRACE_SRC)/ceph_btf_local.h $(EMBEDDED_DWARF_HDR) $(PROG_OBJS)
 
 TEST_BIN := $(OUTPUT)/test_osd_cmdline_parser
 
-$(TEST_BIN): tests/test_osd_cmdline_parser.cc $(OSDTRACE_SRC)/utils.h | $(OUTPUT)
+$(TEST_BIN): tests/test_osd_cmdline_parser.cc $(OSDTRACE_SRC)/utils.h $(OSDTRACE_SRC)/bpf_ceph_types.h | $(OUTPUT)
 	$(call msg,CXX,$@)
 	$(Q)$(CXX) $(CXXFLAGS) -I$(OSDTRACE_SRC) -o $@ $<
 

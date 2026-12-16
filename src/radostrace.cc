@@ -85,7 +85,7 @@ bool export_csv = false;
 std::string csv_output_file = "radostrace_events.csv";
 
 const char * ceph_osd_op_str(int opc) {
-    const char *op_str = NULL;
+    const char *op_str = "???";
 #define GENERATE_CASE_ENTRY(op, opcode, str)	case CEPH_OSD_OP_##op: op_str=str; break;
     switch (opc) {
     __CEPH_FORALL_OSD_OPS(GENERATE_CASE_ENTRY)
