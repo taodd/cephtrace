@@ -848,6 +848,8 @@ static int handle_event(void *ctx, void *data, size_t size) {
     osds[num_osd] = osd_id;
     pids[num_osd++] = pid;
   }
+  if (stop_requested && ferror(stdout))
+    return -EINTR;
   return 0;
 }
 
@@ -1779,10 +1781,15 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     std::cout << "No execution timeout set (unlimited).\n";
   }
 
-  // Install stop handlers only once polling starts so SIGINT/SIGTERM abort
-  // immediately during slow DWARF startup.
-  signal(SIGINT, signal_handler);
-  signal(SIGTERM, signal_handler);
+  // Install stop handlers without SA_RESTART only once polling starts so
+  // SIGINT/SIGTERM abort immediately during slow DWARF startup and interrupt
+  // polling sleeps promptly once running.
+  struct sigaction sa = {};
+  sa.sa_handler = signal_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
 
   clog << "Started to poll from ring buffer" << endl;
 
@@ -1792,11 +1799,22 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
   // that a burst larger than the ring can be consumed without dropping
   // events.  Output latency is bounded by RINGBUF_DRAIN_INTERVAL_MS, which is
   // irrelevant for a latency tracer.
-  // Cap each consume call so sustained high-IOPS traffic cannot keep
-  // libbpf's inner drain loop running indefinitely while SIGINT/SIGTERM or a
-  // timeout is pending.  1024 records still drains a full 256 KiB ring buffer
-  // in one call, and keeps the final pre-detach drain strictly bounded.
+  //
+  // Cap each poll-loop consume call so sustained traffic cannot keep libbpf's
+  // inner drain loop running indefinitely while SIGINT/SIGTERM or a timeout
+  // is pending.  Derive the final pre-detach drain bound from the ring buffer
+  // capacity and the smallest emitted event (bluestore_lat_v vs op_v plus the
+  // 8-byte BPF ringbuf header, 8-byte aligned) so even a ring full of small
+  // BlueStore events drains completely without livelocking under continuous
+  // load.
   static const size_t MAX_EVENTS_PER_DRAIN = 1024;
+  const size_t min_event_size =
+      std::min(sizeof(struct op_v), sizeof(struct bluestore_lat_v));
+  const size_t min_record_bytes = ((min_event_size + 8 + 7) / 8) * 8;
+  const size_t ring_bytes = bpf_map__max_entries(skel->maps.rb);
+  const size_t max_final_drain =
+      std::max<size_t>(1, ring_bytes / min_record_bytes);
+
   int ret = 0;
   while (!stop_requested && (!timeout_occurred || timeout == -1)) {
     ret = ring_buffer__consume_n(rb.get(), MAX_EVENTS_PER_DRAIN);
@@ -1805,11 +1823,18 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     if (ret == 0)
       usleep(RINGBUF_DRAIN_INTERVAL_MS * 1000);
   }
+  if (ret == -EINTR && stop_requested)
+    ret = 0;
   // Perform a bounded final drain while all probes are still symmetrically
   // attached so we never emit partial ops recorded mid-teardown (e.g.
   // enqueue_op firing without dequeue_op, which underflows queue_lat).
-  if (ret >= 0)
-    ring_buffer__consume_n(rb.get(), MAX_EVENTS_PER_DRAIN); // final drain
+  // Skip draining/flushing if stdout already failed (e.g. a stalled pipe
+  // interrupted by SIGINT/SIGTERM).
+  if (ret >= 0 && !ferror(stdout)) {
+    int drain_ret = ring_buffer__consume_n(rb.get(), max_final_drain);
+    if (drain_ret < 0 && !(drain_ret == -EINTR && stop_requested))
+      ret = drain_ret;
+  }
   link_guard.detach_all();
 
   if (timeout_occurred)
@@ -1817,10 +1842,11 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
   else if (ret < 0)
     cerr << "Ring buffer consume failed: " << ret << endl;
 
-  if (probe_mode == OP_SINGLE_PROBE)
+  if (probe_mode == OP_SINGLE_PROBE && !ferror(stdout))
     print_all_srl();
   report_ringbuf_drops();
-  fflush(stdout);
+  if (!ferror(stdout))
+    fflush(stdout);
 
   clog << "Clean up the eBPF program" << endl;
   return ret < 0 ? 1 : 0;
