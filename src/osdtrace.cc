@@ -1792,19 +1792,24 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
   // that a burst larger than the ring can be consumed without dropping
   // events.  Output latency is bounded by RINGBUF_DRAIN_INTERVAL_MS, which is
   // irrelevant for a latency tracer.
+  // Cap each consume call so sustained high-IOPS traffic cannot keep
+  // libbpf's inner drain loop running indefinitely while SIGINT/SIGTERM or a
+  // timeout is pending.  1024 records still drains a full 256 KiB ring buffer
+  // in one call, and keeps the final pre-detach drain strictly bounded.
+  static const size_t MAX_EVENTS_PER_DRAIN = 1024;
   int ret = 0;
   while (!stop_requested && (!timeout_occurred || timeout == -1)) {
-    ret = ring_buffer__consume(rb.get());
+    ret = ring_buffer__consume_n(rb.get(), MAX_EVENTS_PER_DRAIN);
     if (ret < 0)
       break;
     if (ret == 0)
       usleep(RINGBUF_DRAIN_INTERVAL_MS * 1000);
   }
-  // Perform the final drain while all probes are still symmetrically attached
-  // so we never emit partial ops recorded mid-teardown (e.g. enqueue_op firing
-  // without dequeue_op, which underflows queue_lat).
+  // Perform a bounded final drain while all probes are still symmetrically
+  // attached so we never emit partial ops recorded mid-teardown (e.g.
+  // enqueue_op firing without dequeue_op, which underflows queue_lat).
   if (ret >= 0)
-    ring_buffer__consume(rb.get()); // final drain
+    ring_buffer__consume_n(rb.get(), MAX_EVENTS_PER_DRAIN); // final drain
   link_guard.detach_all();
 
   if (timeout_occurred)
