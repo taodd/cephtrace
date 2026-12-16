@@ -55,6 +55,7 @@ struct AnonHolder {
 union NamedUnion {
   uint32_t as_u32;
   uint64_t as_u64;
+  uint32_t low_bits : 4;
 };
 
 struct MsgBase {
@@ -272,7 +273,20 @@ int main() {
     std::cout << "  [PASS] Test 6: nonexistent module returns false cleanly" << std::endl;
   }
 
+  // Test 7: Union bitfield member is rejected cleanly in both DWARF v4 and v5
+  {
+    DwarfParser::probes_t bf_probes = {
+        {"Worker::probe_target", {{"p", "u", "low_bits"}}}};
+    DwarfParser dp4(bf_probes, {"fixture.cc"});
+    assert(dp4.add_module(so_o0));
+    assert(dp4.parse() != 0);
+    DwarfParser dp5(bf_probes, {"fixture.cc"});
+    assert(dp5.add_module(so_o2));
+    assert(dp5.parse() != 0);
+    std::cout << "  [PASS] Test 7: union bitfield rejected in DWARF v4 and v5" << std::endl;
+  }
+
   run_cmd("rm -rf " + tmpdir);
-  std::cout << "ALL 6 DWARF PARSER UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
+  std::cout << "ALL 7 DWARF PARSER UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }

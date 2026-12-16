@@ -865,6 +865,11 @@ bool DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
           continue;
         }
         *vardie = die;
+        if (dwarf_hasattr_integrate(vardie, DW_AT_data_bit_offset) ||
+            dwarf_hasattr_integrate(vardie, DW_AT_bit_size)) {
+          cerr << "Error: unsupported bitfield member " << member << endl;
+          return false;
+        }
         if (dwarf_hasattr_integrate(vardie, DW_AT_data_member_location)) {
           int mem_off = 0;
           if (!eval_member_location(vardie, mem_off)) {
@@ -877,9 +882,6 @@ bool DwarfParser::find_class_member(Dwarf_Die *vardie, Dwarf_Die *typedie,
                    !dwarf_hasattr(vardie, DW_AT_declaration)) {
           offset = base_off;
           return true;
-        } else if (dwarf_hasattr_integrate(vardie, DW_AT_data_bit_offset)) {
-          cerr << "Error: unsupported bitfield member " << member << endl;
-          return false;
         }
         return false;
       }
