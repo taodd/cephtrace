@@ -261,7 +261,7 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
         }
         // Print CSV Headers
         if (csv_fp && !csv_headers_printed) {
-            fprintf(csv_fp, "pid,client,tid,pool,pg,acting,WR,size,latency,Complete,object,ops,offset,length\n");
+            fprintf(csv_fp, "pid,client,tid,pool,pg,acting,WR,size,latency,Complete,object,ops,offset,length,resent\n");
             csv_headers_printed = true;
         }
 
@@ -270,7 +270,7 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
 
         if (csv_fp) {
             fprintf(csv_fp,
-               "%u,%llu,%llu,%llu,%s,%s,%s,%llu,%llu,%d,%s,%s,%s,%s\n",
+               "%u,%llu,%llu,%llu,%s,%s,%s,%llu,%llu,%d,%s,%s,%s,%s,%d\n",
                 static_cast<unsigned>(op_v->pid),
                 static_cast<unsigned long long>(op_v->cid),
                 static_cast<unsigned long long>(op_v->tid),
@@ -284,7 +284,8 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
                 csv_escape(op_v->object_name).c_str(),
                 csv_escape(ops_str).c_str(),
                 csv_escape(offset_field).c_str(),
-                csv_escape(length_field).c_str());
+                csv_escape(length_field).c_str(),
+                op_v->resent ? 1 : 0);
 
             fflush(csv_fp); // Flush file to disk
         }
