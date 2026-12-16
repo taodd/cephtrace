@@ -730,10 +730,17 @@ int main(int argc, char **argv) {
           // Detailed match info already logged inside import_from_embedded.
       } else {
           clog << "Start to parse dwarf info" << endl;
-          dwarfparser.add_module(librbd_path);
-          dwarfparser.add_module(librados_path);
-          dwarfparser.add_module(libceph_common_path);
-          dwarfparser.parse();
+          if (process_id != -1) {
+              dwarfparser.set_debuginfo_path(
+                  "+:.debug:/proc/" + std::to_string(process_id) +
+                  "/root/usr/lib/debug:/usr/lib/debug");
+          }
+          if (!dwarfparser.add_module(bid_path(librbd_path)) ||
+              !dwarfparser.add_module(bid_path(librados_path)) ||
+              !dwarfparser.add_module(bid_path(libceph_common_path)) ||
+              dwarfparser.parse() != 0) {
+              return 1;
+          }
       }
 
       // Export DWARF info to JSON if requested.  Live-parse path only (we
