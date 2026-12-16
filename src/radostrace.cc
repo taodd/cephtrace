@@ -597,8 +597,6 @@ int parse_args(int argc, char **argv) {
 
 int main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
-  signal(SIGINT, signal_handler);
-  signal(SIGTERM, signal_handler);
 
   if (parse_args(argc, argv) != 0) {
     return 1;
@@ -978,6 +976,11 @@ int main(int argc, char **argv) {
   } else {
       std::cout << "No execution timeout set (unlimited).\n";
   }
+
+  // Install stop handlers only once polling starts so SIGINT/SIGTERM abort
+  // immediately during slow DWARF startup.
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
 
   clog << "Started to poll from ring buffer" << endl;
 
