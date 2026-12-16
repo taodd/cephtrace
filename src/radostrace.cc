@@ -111,10 +111,13 @@ static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
   return vfprintf(stderr, format, args);
 }
 
+// Returns 1 on successful attach, 0 when the symbol is absent in this
+// library (skipped), or a negative errno on attach failure.
 int attach_uprobe(struct bpf_program *prog,
                   DwarfParser &dp,
                   const std::string &path,
                   const std::string &funcname,
+                  std::vector<struct bpf_link *> &links,
                   int process_id = -1) {
 
   std::string pid_path = path;
@@ -127,7 +130,7 @@ int attach_uprobe(struct bpf_program *prog,
   size_t func_addr = func2pc[funcname];
   if (func_addr == 0) {
     cerr << "Warning: func_addr is zero for " << funcname << " in " << path << ", skipping uprobe" << endl;
-    return -1;
+    return 0;
   }
   struct bpf_link *ulink = bpf_program__attach_uprobe(
       prog,
@@ -135,18 +138,19 @@ int attach_uprobe(struct bpf_program *prog,
       process_id,  // Use the specified process ID
       pid_path.c_str(), func_addr);
   if (!ulink) {
-    int err = -errno;
-    cerr << "Failed to attach uprobe to " << funcname << ": "
+    int err = errno ? -errno : -1;
+    cerr << "Failed to attach uprobe to " << funcname << " in " << path << ": "
          << strerror(-err) << endl;
     return err;
   }
+  links.push_back(ulink);
 
   if (process_id > 0) {
     clog << "uprobe " << funcname << " attached to process " << process_id << endl;
   } else {
     clog << "uprobe " << funcname << " attached to all processes" << endl;
   }
-  return 0;
+  return 1;
 }
 
 int digitnum(int x) {
@@ -644,7 +648,14 @@ int main(int argc, char **argv) {
   struct radostrace_bpf *skel;
   // long uprobe_offset;
   int ret = 0;
-  struct ring_buffer *rb;
+  struct ring_buffer *rb = NULL;
+  std::vector<struct bpf_link *> links;
+  auto detach_links = [&links]() {
+    for (auto *link : links) {
+      bpf_link__destroy(link);
+    }
+    links.clear();
+  };
 
   DwarfParser dwarfparser(rados_probes, probe_units);
   // Layout facts the BPF program needs; must be registered before parse().
@@ -950,13 +961,37 @@ int main(int argc, char **argv) {
   clog << "BPF prog loaded" << endl;
 
   // Attach uprobes for every (lib, func) where the lib actually contains
-  // the symbol.  attach_uprobe already prints "func_addr is zero ...
-  // skipping" and returns -1 for the absent ones.  Without iterating all
-  // three libs, tentacle (Objecter only in libceph-common) would attach
-  // nothing and silently produce zero trace rows.
+  // the symbol.  attach_uprobe returns 0 when a symbol is absent (skipped,
+  // e.g. tentacle where Objecter only lives in libceph-common, or CentOS
+  // librbd where only _finish_op exists), 1 on attach, and < 0 on a kernel
+  // attach error.  Fail immediately on any kernel attach error so a partial
+  // failure in one symbol-bearing library cannot be masked by another.
+  int send_attached = 0;
+  int finish_attached = 0;
   for (const auto& p : rados_lib_paths) {
-    attach_uprobe(skel->progs.uprobe_send_op, dwarfparser, p, "Objecter::_send_op", process_id);
-    attach_uprobe(skel->progs.uprobe_finish_op, dwarfparser, p, "Objecter::_finish_op", process_id);
+    int send_rc = attach_uprobe(skel->progs.uprobe_send_op, dwarfparser, p,
+                                "Objecter::_send_op", links, process_id);
+    if (send_rc < 0) {
+      ret = send_rc;
+      goto cleanup;
+    }
+    if (send_rc > 0)
+      ++send_attached;
+
+    int finish_rc = attach_uprobe(skel->progs.uprobe_finish_op, dwarfparser, p,
+                                  "Objecter::_finish_op", links, process_id);
+    if (finish_rc < 0) {
+      ret = finish_rc;
+      goto cleanup;
+    }
+    if (finish_rc > 0)
+      ++finish_attached;
+  }
+  if (send_attached == 0 || finish_attached == 0) {
+    cerr << "Error: failed to attach required Objecter uprobes (send_op="
+         << send_attached << ", finish_op=" << finish_attached << ")" << endl;
+    ret = -1;
+    goto cleanup;
   }
 
   clog << "New a ring buffer" << endl;
@@ -1010,7 +1045,7 @@ int main(int argc, char **argv) {
     // Detach first so no new finish events race with the map walk, then
     // drain what the probes already submitted (consume, not poll: with
     // BPF_RB_NO_WAKEUP the epoll fd never signals readiness).
-    radostrace_bpf::detach(skel);
+    detach_links();
     ret = ring_buffer__consume(rb);
     if (ret < 0) {
       cerr << "Error draining ring buffer: " << -ret << endl;
@@ -1022,7 +1057,9 @@ int main(int argc, char **argv) {
 cleanup:
   fflush(stdout);  // rows before the stderr log line when both are redirected
   clog << "Clean up the eBPF program" << endl;
-  ring_buffer__free(rb);
+  detach_links();
+  if (rb)
+    ring_buffer__free(rb);
   radostrace_bpf__destroy(skel);
   return ret < 0 ? 1 : 0;
 }
