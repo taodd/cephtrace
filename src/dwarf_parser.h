@@ -61,7 +61,6 @@ class DwarfParser {
   std::vector<Dwfl *> dwfls;
   Dwfl_Module *cur_mod;
   std::string cur_mod_name;
-  Dwarf_Die *cur_cu;
   Dwarf_CFI *cfi_debug;
   Dwarf_CFI *cfi_eh;
   Dwarf_Addr cfi_debug_bias;
@@ -75,7 +74,6 @@ class DwarfParser {
   ~DwarfParser();
   void add_module(std::string);
   bool die_has_loclist(Dwarf_Die *);
-  bool has_loclist();
   Dwarf_Die *resolve_typedecl(Dwarf_Die *);
   Dwarf_Die *resolve_type_name(const std::string&);
   void request_type_size(const std::string&);

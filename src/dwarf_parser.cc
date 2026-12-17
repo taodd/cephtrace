@@ -46,9 +46,15 @@ bool DwarfParser::die_has_loclist(Dwarf_Die *begin_die) {
     switch (dwarf_tag(&die)) {
       case DW_TAG_formal_parameter:
       case DW_TAG_variable:
-        if (dwarf_attr_integrate(&die, DW_AT_location, &loc) &&
-            dwarf_whatform(&loc) == DW_FORM_sec_offset)
-          return true;
+        if (dwarf_attr_integrate(&die, DW_AT_location, &loc)) {
+          unsigned int form = dwarf_whatform(&loc);
+          if (form == DW_FORM_sec_offset
+#ifdef DW_FORM_loclistx
+              || form == DW_FORM_loclistx
+#endif
+          )
+            return true;
+        }
         break;
       default:
         if (dwarf_haschildren(&die))
@@ -58,11 +64,6 @@ bool DwarfParser::die_has_loclist(Dwarf_Die *begin_die) {
   } while (dwarf_siblingof(&die, &die) == 0);
 
   return false;
-}
-
-bool DwarfParser::has_loclist() {
-  assert(cur_cu);
-  return die_has_loclist(cur_cu);
 }
 
 bool DwarfParser::func_entrypc(Dwarf_Die *func, Dwarf_Addr *addr) {
@@ -670,8 +671,8 @@ bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
   int dwbias = 0;
   entrypc += dwbias;
 
-  // identify whether it's compiled with -O2 -g
-  if (has_loclist()) {
+  // identify whether it's compiled with optimization (location lists present)
+  if (die_has_loclist(func)) {
     pc = entrypc;
     return true;
   }
@@ -1242,7 +1243,6 @@ static int handle_module(Dwfl_Module *dwflmod, void **userdata,
       //cout << "handle_module cu name " << cu_name << endl;
       if (dp->filter_cu(cu_name) || cu_name == "<artificial>") {
         //cout << "cu name " << cu_name << endl;
-        dp->cur_cu = &cu_die;
         dwarf_getfuncs(&cu_die, (int (*)(Dwarf_Die *, void *))handle_function,
                        dp, 0);
       }
@@ -1291,7 +1291,6 @@ DwarfParser::DwarfParser(probes_t ps, vector<string> pus)
     : probe_units(pus),
       probes(ps),
       cur_mod(NULL),
-      cur_cu(NULL),
       cfi_debug(NULL),
       cfi_eh(NULL) {
 }
