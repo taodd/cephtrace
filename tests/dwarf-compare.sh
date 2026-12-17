@@ -14,7 +14,14 @@ install_dbgsyms_from_launchpad() {
     local pkgs="$*"
     local ceph_ver arch src_page candidate_paths base_url workdir pkg
     ceph_ver=$(dpkg -l ceph-common | awk '/^ii/ {print $3}')
-    arch=$(dpkg --print-architecture)
+    # Ubuntu 26.04+ publishes amd64v3 variant builds alongside baseline amd64
+    # with distinct build-ids and _amd64v3.ddeb filenames on Launchpad.  Prefer
+    # the installed ceph-common Architecture-Variant when present so the fetched
+    # dbgsyms match the installed binaries.
+    arch=$(dpkg-query -W -f='${Architecture-Variant}\n' ceph-common 2>/dev/null || true)
+    if [ -z "$arch" ]; then
+        arch=$(dpkg --print-architecture)
+    fi
     src_page="https://launchpad.net/ubuntu/+source/ceph/${ceph_ver}"
 
     # The source-package page links one build per architecture.  We don't
