@@ -47,6 +47,7 @@ class DwarfParser {
   typedef std::map<std::string, std::vector<std::vector<std::string>>> probes_t;
   mod_func2vf_t mod_func2vf;
   mod_func2pc_t mod_func2pc;
+  mod_func2pc_t mod_func2entrypc;
   mod_type_sizes_t mod_type_sizes;
   mod_member_offsets_t mod_member_offsets;
   // basename → full path on disk for every add_module() call.  Lets
@@ -118,7 +119,7 @@ class DwarfParser {
   bool find_prologue(Dwarf_Die *func, Dwarf_Addr &pc);
   void dwarf_die_type(Dwarf_Die *, Dwarf_Die *);
   bool find_class_member(Dwarf_Die *, Dwarf_Die *, std::string,
-                         Dwarf_Attribute *);
+                         Dwarf_Attribute *, Dwarf_Word *base_offset = NULL);
   bool translate_fields(Dwarf_Die *, Dwarf_Die *, Dwarf_Addr,
                         std::vector<std::string>, std::vector<Field> &);
   bool filter_func(std::string);
