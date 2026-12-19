@@ -1155,7 +1155,13 @@ int parse_args(int argc, char **argv) {
         print_usage(argv[0], std::cerr);
         return -1;
       case ':':
-        std::cerr << "Missing argument for option -" << static_cast<char>(optopt) << std::endl;
+        if (optopt != 0) {
+          std::cerr << "Missing argument for option -" << static_cast<char>(optopt) << std::endl;
+        } else if (optind > 0 && optind <= argc) {
+          std::cerr << "Missing argument for option " << argv[optind - 1] << std::endl;
+        } else {
+          std::cerr << "Missing option argument" << std::endl;
+        }
         return -1;
     }
   }
@@ -1172,7 +1178,13 @@ bool fill_map_hprobes(std::string mod_path, DwarfParser &dwarfparser, struct bpf
   auto &func2vf = dwarfparser.mod_func2vf[mod_basename];
   for (const auto &x : func2vf) {
     const std::string &funcname = x.first;
-    int key_idx = func_id[funcname];
+    auto it = func_id.find(funcname);
+    if (it == func_id.end()) {
+      cerr << "Warning: skipping unknown function " << funcname
+           << " in DWARF hprobes data" << endl;
+      continue;
+    }
+    int key_idx = it->second;
     for (const auto &vf : x.second) {
       struct VarField_Kernel vfk = {};
       vfk.varloc = vf.varloc;
