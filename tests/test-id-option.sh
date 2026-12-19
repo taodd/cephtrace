@@ -10,10 +10,8 @@
 #   - --id with a negative value fails with "must be non-negative"
 #   - the removed -o option is rejected by getopt
 #
-# Exit codes from `parse_args() < 0` get converted to `return 0` inside
-# osdtrace's `main()`, so we anchor on stderr substrings rather than the
-# numeric exit code for parse-time errors.  For main()-time errors (--id
-# resolution, --id/-p conflict) the binary exits 1 — those we check both.
+# Check both stderr substrings and non-zero exit status for parse-time and
+# runtime errors.
 
 set -u
 
@@ -80,18 +78,37 @@ expect_stderr "conflict_with_-p" \
 
 expect_stderr "non_numeric" \
     "Invalid --id value: abc" \
-    -1 -- --id abc
+    1 -- --id abc
 
 expect_stderr "negative" \
     "Invalid --id value (must be non-negative): -1" \
-    -1 -- --id -1
+    1 -- --id -1
 
-# -o was removed when --id replaced it; getopt should print the standard
-# `invalid option` diagnostic.  Anchor on `?` being treated as the help
-# fall-through (which prints the usage banner that starts with "Usage:").
+expect_stderr "trailing_junk_id" \
+    "Invalid --id value: 12abc" \
+    1 -- --id 12abc
+
+expect_stderr "trailing_junk_timeout" \
+    "Invalid timeout value" \
+    1 -- -t 10s
+
+expect_stderr "negative_latency" \
+    "Invalid latency threshold" \
+    1 -- -l -5
+
+expect_stderr "invalid_pid" \
+    "Invalid PID value: 0" \
+    1 -- -p 0
+
+expect_stderr "unexpected_positional" \
+    "Unexpected argument: extra" \
+    1 -- extra
+
+# -o was removed when --id replaced it; getopt should reject it with exit 1
+# and print the usage banner on stderr.
 expect_stderr "o_option_removed" \
     "Usage:" \
-    -1 -- -o 0
+    1 -- -o 0
 
 info "=== Summary: $pass_count passed, $fail_count failed ==="
 if (( fail_count > 0 )); then
