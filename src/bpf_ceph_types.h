@@ -414,6 +414,12 @@ static inline int ceph_osd_op_call(int op)
   return op == CEPH_OSD_OP_CALL;
 }
 
+/*
+ * Ops whose OSDOp.op.extent.{offset,length} fields are populated by the
+ * Ceph client. Intentionally wider than upstream ceph_osd_op_uses_extent():
+ * ObjectOperation::omap_set() and omap_get_keys() also fill op.extent so
+ * radostrace can report their payload size.
+ */
 static inline int ceph_osd_op_extent(int op)
 {
     return op == CEPH_OSD_OP_READ ||
@@ -427,7 +433,9 @@ static inline int ceph_osd_op_extent(int op)
 	   op == CEPH_OSD_OP_ZERO ||
 	   op == CEPH_OSD_OP_APPEND ||
 	   op == CEPH_OSD_OP_TRIMTRUNC ||
-	   op == CEPH_OSD_OP_CMPEXT;
+	   op == CEPH_OSD_OP_CMPEXT ||
+	   op == CEPH_OSD_OP_OMAPSETVALS ||
+	   op == CEPH_OSD_OP_OMAPGETKEYS;
 }
 
 static inline int ceph_osd_op_type_data(int op)

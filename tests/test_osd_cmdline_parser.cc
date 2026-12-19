@@ -116,8 +116,8 @@ int main() {
         assert(ceph_osd_op_extent(CEPH_OSD_OP_TRUNCATE));
         assert(ceph_osd_op_extent(CEPH_OSD_OP_MASKTRUNC));
         assert(ceph_osd_op_extent(CEPH_OSD_OP_TRIMTRUNC));
-        assert(!ceph_osd_op_extent(CEPH_OSD_OP_OMAPSETVALS));
-        assert(!ceph_osd_op_extent(CEPH_OSD_OP_OMAPGETKEYS));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_OMAPSETVALS));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_OMAPGETKEYS));
         assert(!ceph_osd_op_extent(CEPH_OSD_OP_STAT));
         assert(!ceph_osd_op_extent(CEPH_OSD_OP_CALL));
 
