@@ -59,23 +59,36 @@ class DwarfParser {
 
  private:
   std::vector<Dwfl *> dwfls;
-  Dwfl_Module *cur_mod;
+  std::string debuginfo_path;
+  char *debuginfo_path_ptr = nullptr;
+  Dwfl_Callbacks dwfl_callbacks = {
+      .find_elf = dwfl_linux_proc_find_elf,
+      .find_debuginfo = dwfl_standard_find_debuginfo,
+      .section_address = dwfl_offline_section_address,
+      .debuginfo_path = nullptr};
+  Dwfl_Module *cur_mod = nullptr;
+  Dwarf_Addr cur_mod_bias = 0;
   std::string cur_mod_name;
-  Dwarf_Die *cur_cu;
-  Dwarf_CFI *cfi_debug;
-  Dwarf_CFI *cfi_eh;
-  Dwarf_Addr cfi_debug_bias;
-  Dwarf_Addr cfi_eh_bias;
+  Dwarf_Die *cur_cu = nullptr;
+  Dwarf_CFI *cfi_debug = nullptr;
+  Dwarf_CFI *cfi_eh = nullptr;
+  Dwarf_Addr cfi_debug_bias = 0;
+  Dwarf_Addr cfi_eh_bias = 0;
+  size_t parsed_dwarf_modules = 0;
+  size_t missing_dwarf_modules = 0;
 
  public:
-  int parse();
+  int parse(bool require_all_modules = false);
 
   DwarfParser(probes_t probes, std::vector<std::string> probe_units);
+  DwarfParser(const DwarfParser &) = delete;
+  DwarfParser &operator=(const DwarfParser &) = delete;
 
   ~DwarfParser();
-  void add_module(std::string);
-  bool die_has_loclist(Dwarf_Die *);
-  bool has_loclist();
+  void set_debuginfo_path(const std::string &);
+  bool add_module(std::string);
+  bool die_has_loclist(Dwarf_Die *) const;
+  bool has_loclist() const;
   Dwarf_Die *resolve_typedecl(Dwarf_Die *);
   Dwarf_Die *resolve_type_name(const std::string&);
   void request_type_size(const std::string&);
@@ -116,15 +129,16 @@ class DwarfParser {
                           VarLocation &);
   bool func_entrypc(Dwarf_Die *, Dwarf_Addr *);
   bool find_prologue(Dwarf_Die *func, Dwarf_Addr &pc);
-  void dwarf_die_type(Dwarf_Die *, Dwarf_Die *);
-  bool find_class_member(Dwarf_Die *, Dwarf_Die *, std::string,
-                         Dwarf_Attribute *);
-  bool translate_fields(Dwarf_Die *, Dwarf_Die *, Dwarf_Addr,
-                        std::vector<std::string>, std::vector<Field> &);
-  bool filter_func(std::string);
-  bool filter_cu(std::string);
-  bool translate_expr(Dwarf_Attribute *, Dwarf_Op *, Dwarf_Addr, VarLocation &);
-  Dwfl *create_dwfl(int, const char *);
+  bool vaddr_to_file_offset(Dwarf_Addr pc, Dwarf_Addr &offset) const;
+  bool dwarf_die_type(Dwarf_Die *, Dwarf_Die *) const;
+  bool find_class_member(Dwarf_Die *, Dwarf_Die *, const std::string &, int &);
+  bool translate_fields(Dwarf_Die *, Dwarf_Die *,
+                        const std::vector<std::string> &, std::vector<Field> &);
+  bool filter_func(const std::string &);
+  bool filter_cu(const std::string &);
+  bool translate_expr(Dwarf_Attribute *, const Dwarf_Op *, size_t, Dwarf_Addr,
+                      VarLocation &);
+  Dwfl *create_dwfl(const char *);
   std::string special_inlined_function_scope(const char *);
   Dwarf_Die * dwarf_attr_die(Dwarf_Die*, unsigned int, Dwarf_Die*);
   /**

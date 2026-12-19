@@ -1553,8 +1553,15 @@ static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) 
       // Detailed match info already logged inside import_from_embedded.
     } else {
       clog << "Start to parse dwarf info" << endl;
-      dwarfparser.add_module(target.osd_path);
-      dwarfparser.parse();
+      if (!target.pids.empty()) {
+        dwarfparser.set_debuginfo_path(
+            "+:.debug:/proc/" + std::to_string(*target.pids.begin()) +
+            "/root/usr/lib/debug:/usr/lib/debug");
+      }
+      if (!dwarfparser.add_module(osd_buildid_path) ||
+          dwarfparser.parse() != 0) {
+        return 1;
+      }
     }
   }
   return 0;

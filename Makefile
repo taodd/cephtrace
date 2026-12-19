@@ -82,14 +82,21 @@ endif
 all: $(OSDTRACE_SRC)/ceph_btf_local.h $(EMBEDDED_DWARF_HDR) $(PROG_OBJS)
 
 TEST_BIN := $(OUTPUT)/test_osd_cmdline_parser
+TEST_DWARF_BIN := $(OUTPUT)/test_dwarf_parser
 
 $(TEST_BIN): tests/test_osd_cmdline_parser.cc $(OSDTRACE_SRC)/utils.h | $(OUTPUT)
 	$(call msg,CXX,$@)
 	$(Q)$(CXX) $(CXXFLAGS) -I$(OSDTRACE_SRC) -o $@ $<
 
-test: $(TEST_BIN)
-	$(call msg,TEST,$<)
+$(TEST_DWARF_BIN): tests/test_dwarf_parser.cc $(COMMON_OBJS) $(OSDTRACE_SRC)/dwarf_parser.h $(OSDTRACE_SRC)/bpf_ceph_types.h $(OSDTRACE_SRC)/utils.h | $(OUTPUT)
+	$(call msg,CXX,$@)
+	$(Q)$(CXX) $(CXXFLAGS) -I$(OSDTRACE_SRC) -o $@ $< $(COMMON_OBJS) -lelf -ldw -lz -ldl
+
+test: $(TEST_BIN) $(TEST_DWARF_BIN)
+	$(call msg,TEST,$(TEST_BIN))
 	$(Q)$(TEST_BIN)
+	$(call msg,TEST,$(TEST_DWARF_BIN))
+	$(Q)$(TEST_DWARF_BIN)
 
 install:
 	$(call msg,INSTALL)
@@ -263,7 +270,7 @@ $(EMBEDDED_DWARF_HDR): $(EMBEDDED_DWARF_GEN) $(EMBEDDED_DWARF_JSON)
 	$(Q)python3 $(EMBEDDED_DWARF_GEN)
 
 # Special rule for dwarf_parser.o since it doesn't need a skel.h
-$(OUTPUT)/dwarf_parser.o: $(OSDTRACE_SRC)/dwarf_parser.cc $(OUTPUT)/osdtrace.skel.h $(EMBEDDED_DWARF_HDR) $(OSDTRACE_SRC)/*.h | $(OUTPUT) $(LIBBPF_OBJ)
+$(OUTPUT)/dwarf_parser.o: $(OSDTRACE_SRC)/dwarf_parser.cc $(EMBEDDED_DWARF_HDR) $(OSDTRACE_SRC)/*.h | $(OUTPUT)
 	$(call msg,CXX,$@)
 	$(Q)$(CXX) $(CXXFLAGS) -c -o $@ $<
 
