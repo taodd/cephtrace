@@ -39,6 +39,10 @@ OPTIONS
 
    Only show operations with latency greater than or equal to threshold
 
+-d, --debug
+
+   Enable BPF trace_pipe debug output
+
 -V, --version
 
    Print version information and exit

@@ -60,6 +60,7 @@ sudo ./kfstrace -m all
 -m, --mode <mode>        Tracing mode: mds (default), osd, or all
 -t, --timeout <seconds>  Run for specified duration then exit
 -l, --latency <us>       Only show operations with latency >= threshold
+-d, --debug              Enable BPF trace_pipe debug output
 -V, --version            Print version information and exit
 -h, --help               Show help message
 ```
