@@ -65,7 +65,7 @@ std::string get_package_version(const std::string& library_path) {
     } else if (base_name == "rbd") {
         alt_names = {"librbd1", "ceph-common"};
     } else if (base_name == "ceph-common") {
-        alt_names = {"ceph-common"};
+        alt_names = {"ceph-common", "librados2"};
     } else if (base_name == "ceph-osd") {
         alt_names = {"ceph-osd", "ceph-common"};
     } else {
