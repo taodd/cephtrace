@@ -94,6 +94,7 @@ sudo ./radostrace
                            container status, traceability, version) and exit
 --list-embedded            List Ceph versions with DWARF data compiled into
                            this binary and exit
+-d, --debug                Enable BPF trace_pipe and DWARF debug output
 -V, --version              Print version information and exit
 -h, --help                 Show help message
 ```

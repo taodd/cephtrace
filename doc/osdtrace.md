@@ -108,14 +108,16 @@ sudo ./osdtrace
                            container status, traceability, version) and exit
 --list-embedded            List Ceph versions with DWARF data compiled into
                            this binary and exit
+-d, --debug                Enable BPF trace_pipe and DWARF debug output
 -V, --version              Print version information and exit
 -h                         Show help message
 ```
 
 By default osdtrace runs in **full tracing mode**, printing the complete latency
 breakdown (messenger, OSD, peers, overall BlueStore latency) for every operation.
-The former `-x` flag is gone - its output is now the default; the `-d` and `-m`
-aggregation options were removed at the same time.
+The former `-x` flag is gone - its output is now the default; the old `-d` and
+`-m` aggregation options were removed at the same time (`-d` now enables debug
+output).
 
 ### Examples
 

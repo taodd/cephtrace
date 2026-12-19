@@ -208,7 +208,7 @@ int uprobe_finish_op(struct pt_regs *ctx) {
   struct client_op_v *opv = bpf_map_lookup_elem(&ops, &key);
 
   if (NULL == opv) {
-    bpf_printk("uprobe_finish_op, no previous send_op info, client id %lld, tid %lld\n", key.cid, key.tid);
+    debug_printk("uprobe_finish_op, no previous send_op info, client id %lld, tid %lld\n", key.cid, key.tid);
     return 0;
   }
   opv->finish_stamp = bpf_ktime_get_boot_ns();

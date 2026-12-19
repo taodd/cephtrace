@@ -3,6 +3,14 @@
 
 #include <stddef.h>
 
+const volatile __u8 DEBUG_OUTPUT = 0;
+
+#define debug_printk(fmt, ...)        \
+  do {                                \
+    if (DEBUG_OUTPUT)                 \
+      bpf_printk(fmt, ##__VA_ARGS__); \
+  } while (0)
+
 struct utime_t {
   __u32 sec;
   __u32 nsec;
@@ -67,7 +75,7 @@ __u64 fetch_register(const struct pt_regs *const ctx, int reg) {
   else if (reg == 15)
     v = ctx->r15;
   else {
-    bpf_printk("fetch_register: unexpected x86_64 register %d\n", reg);
+    debug_printk("fetch_register: unexpected x86_64 register %d\n", reg);
   }
 
 #elif defined(__TARGET_ARCH_arm64)
@@ -80,7 +88,7 @@ __u64 fetch_register(const struct pt_regs *const ctx, int reg) {
   else if (reg == 31)
     v = regs->sp;
   else {
-    bpf_printk("fetch_register: unexpected ARM64 register %d\n", reg);
+    debug_printk("fetch_register: unexpected ARM64 register %d\n", reg);
   }
 
 #else
@@ -176,22 +184,22 @@ __u64 fetch_var_member_addr(__u64 cur_addr, struct VarField *vf) {
 
 int print_vf(struct VarField *vf) {
   if (vf == NULL) return 0;
-  bpf_printk("reg %d offset %d onstack %d\n", vf->varloc.reg, vf->varloc.offset,
+  debug_printk("reg %d offset %d onstack %d\n", vf->varloc.reg, vf->varloc.offset,
              vf->varloc.stack);
   if (1 >= vf->size) return 0;
-  bpf_printk("field 1 offset %d, pointer %d", vf->fields[1].offset,
+  debug_printk("field 1 offset %d, pointer %d", vf->fields[1].offset,
              vf->fields[1].pointer);
   if (2 >= vf->size) return 0;
-  bpf_printk("field 2 offset %d, pointer %d", vf->fields[2].offset,
+  debug_printk("field 2 offset %d, pointer %d", vf->fields[2].offset,
              vf->fields[2].pointer);
   if (3 >= vf->size) return 0;
-  bpf_printk("field 3 offset %d, pointer %d", vf->fields[3].offset,
+  debug_printk("field 3 offset %d, pointer %d", vf->fields[3].offset,
              vf->fields[3].pointer);
   if (4 >= vf->size) return 0;
-  bpf_printk("field 4 offset %d, pointer %d", vf->fields[4].offset,
+  debug_printk("field 4 offset %d, pointer %d", vf->fields[4].offset,
              vf->fields[4].pointer);
   if (5 >= vf->size) return 0;
-  bpf_printk("field 5 offset %d, pointer %d", vf->fields[5].offset,
+  debug_printk("field 5 offset %d, pointer %d", vf->fields[5].offset,
              vf->fields[5].pointer);
   return 0;
 }

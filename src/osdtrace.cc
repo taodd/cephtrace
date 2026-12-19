@@ -1030,6 +1030,7 @@ int parse_args(int argc, char **argv) {
     {"list-embedded", no_argument, 0, 0},
     {"id", required_argument, 0, 0},
     {"all", no_argument, 0, 'a'},
+    {"debug", no_argument, 0, 'd'},
     {0, 0, 0, 0}
   };
 
@@ -1038,7 +1039,7 @@ int parse_args(int argc, char **argv) {
   // it in a plain char is unsafe on platforms where char is unsigned by
   // default (the `!= -1` test can then loop forever).  Match kfstrace.
   int opt;
-  while ((opt = getopt_long(argc, argv, ":st:bj:i:l:p:Va", long_options, &option_index)) != -1) {
+  while ((opt = getopt_long(argc, argv, ":st:bj:i:l:p:Vad", long_options, &option_index)) != -1) {
     switch (opt) {
       case 0:
         // Handle long options
@@ -1072,6 +1073,9 @@ int parse_args(int argc, char **argv) {
 
       case 'a':
         trace_all = true;
+        break;
+      case 'd':
+        get_debug_mode() = true;
         break;
       case 's':
         probe_mode &= ~OP_FULL_PROBE;
@@ -1118,7 +1122,7 @@ int parse_args(int argc, char **argv) {
         break;
       case '?':
       case 'h':
-        std::cout << "Usage: " << argv[0] << " [-s] [-l <milliseconds>] [-b] [-j] [-i <filename>] [-t <seconds>] [-a] [-p <pid1,pid2,...>] [--id <osd-id1,osd-id2,...>] [--skip-version-check] [--list] [--list-embedded]\n";
+        std::cout << "Usage: " << argv[0] << " [-s] [-l <milliseconds>] [-b] [-j] [-i <filename>] [-t <seconds>] [-a] [-d] [-p <pid1,pid2,...>] [--id <osd-id1,osd-id2,...>] [--skip-version-check] [--list] [--list-embedded]\n";
         std::cout << "  -s                        Set probe mode to Single OP (logs PrimaryLogPG::log_op_stats only)\n";
         std::cout << "  -l <milliseconds>         Set operation latency threshold to capture\n";
         std::cout << "  -b                        Set probe mode to Bluestore\n";
@@ -1131,6 +1135,7 @@ int parse_args(int argc, char **argv) {
         std::cout << "  --skip-version-check      Skip version check when importing DWARF JSON (currently needed for containers)\n";
         std::cout << "  --list                    List active ceph-osd processes on the host, their PIDs and OSD IDs, and exit\n";
         std::cout << "  --list-embedded           List the Ceph versions with DWARF data compiled into this binary, and exit\n";
+        std::cout << "  -d, --debug               Enable BPF trace_pipe and DWARF debug output\n";
         std::cout << "  -V, --version             Print version information and exit\n";
         std::cout << "  -h                        Show this help message\n";
         exit(0);
@@ -1675,6 +1680,11 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
       clog << "Scaled LRU hash maps to " << lru_entries << " entries for "
            << ncpus << " possible CPUs" << endl;
     }
+  }
+
+  skel->rodata->DEBUG_OUTPUT = get_debug_mode() ? 1 : 0;
+  if (get_debug_mode()) {
+    clog << "BPF debug output enabled (view with: cat /sys/kernel/debug/tracing/trace_pipe)" << endl;
   }
 
   int load_ret = osdtrace_bpf__load(skel.get());

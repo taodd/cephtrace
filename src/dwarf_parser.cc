@@ -683,11 +683,13 @@ bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
     return false;
   }
 
-  if (bcnt > 1) {
-    cout << "Found more than 1 prologue for function " << funcname << endl;
+  if (bcnt > 1 && get_debug_mode()) {
+    cerr << "Found more than 1 prologue for function " << funcname << endl;
   }
   pc = bkpts[0];
-  cout << "prologue is " << pc << endl;
+  if (get_debug_mode()) {
+    cerr << "prologue is " << pc << endl;
+  }
   return true;
 }
 
@@ -696,7 +698,9 @@ void DwarfParser::dwarf_die_type(Dwarf_Die *die, Dwarf_Die *typedie_mem) {
   attr = dwarf_attr_integrate(die, DW_AT_type, &attr_mem);
   Dwarf_Die *tmpdie = dwarf_formref_die(attr, typedie_mem);
   if (tmpdie != NULL && dwarf_tag(tmpdie) == DW_TAG_unspecified_type) {
-    cout << "detects unspecified type" << endl;
+    if (get_debug_mode()) {
+      cerr << "detects unspecified type" << endl;
+    }
   } else if (tmpdie == NULL) {
     cerr << "no type dectected" << endl;
   }
@@ -921,10 +925,11 @@ std::string special_inlined_function_scope(const char *funcname){
 // implement the callback function handle_attr
 static int handle_attr(Dwarf_Attribute *attr, void *data) {
   (void)data;
+  if (!get_debug_mode()) return 0;
   unsigned int code = dwarf_whatattr(attr);
   unsigned int form = dwarf_whatform(attr);
   // print code name and form name
-  printf("  code: %s, form: %s\n", DwarfParser::dwarf_attr_string(code), DwarfParser::dwarf_form_string(form));
+  fprintf(stderr, "  code: %s, form: %s\n", DwarfParser::dwarf_attr_string(code), DwarfParser::dwarf_form_string(form));
   return 0;
 }
 
@@ -979,7 +984,7 @@ static int handle_function(Dwarf_Die *die, void *data) {
      return 0;
   } 
   
-  if (dwarf_getattrs(die, handle_attr, NULL, 0) != 1) {
+  if (get_debug_mode() && dwarf_getattrs(die, handle_attr, NULL, 0) != 1) {
     cerr << "dwarf_getattrs failed" << endl;
   }
 
