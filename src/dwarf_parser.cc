@@ -1315,10 +1315,12 @@ static int preprocess_module(Dwfl_Module *dwflmod, void **userdata,
   Dwarf *dwarf = dwfl_module_getdwarf(dwflmod, &modbias);
 
   if (!dwarf) {
-    cerr << "preprocess_module dwarf get error for " << mod_path << endl;
-    clog << "Please ensure the debug symbol is installed" << endl;
-    return DWARF_CB_ABORT;
+    cerr << "Warning: no DWARF debuginfo for " << mod_path
+         << ", skipping module" << endl;
+    dp->missing_dwarf_modules++;
+    return DWARF_CB_OK;
   }
+  dp->parsed_dwarf_modules++;
 
 
   dp->traverse_module(dwflmod, dwarf, true); 
@@ -1358,8 +1360,7 @@ static int handle_module(Dwfl_Module *dwflmod, void **userdata,
   Dwarf *dwarf = dwfl_module_getdwarf(dwflmod, &modbias);
 
   if (!dwarf) {
-    cerr << "handle_module dwarf get error for " << mod_path << endl;
-    return DWARF_CB_ABORT;
+    return DWARF_CB_OK;
   }
   dp->cur_mod_bias = modbias;
   dp->cfi_debug = dwfl_module_dwarf_cfi(dwflmod, &dp->cfi_debug_bias);
@@ -1398,17 +1399,29 @@ static int handle_module(Dwfl_Module *dwflmod, void **userdata,
   return DWARF_CB_OK;
 }
 
-int DwarfParser::parse() {
+int DwarfParser::parse(bool require_all_modules) {
   if (dwfls.empty()) return -1;
   if(getenv("DEBUGINFOD_URLS") == NULL) {
     //If the DEBUGINFOD_URLS is not set, set it to https://debuginfod.ubuntu.com as default
     setenv("DEBUGINFOD_URLS", "https://debuginfod.ubuntu.com", 0);
   }
 
+  parsed_dwarf_modules = 0;
+  missing_dwarf_modules = 0;
+
   for (auto dwfl: dwfls) {
     if (dwfl_getmodules(dwfl, preprocess_module, this, 0) != 0) {
       return -1;
     }
+  }
+  if (parsed_dwarf_modules == 0) {
+    cerr << "Error: no modules had DWARF debuginfo; please ensure debug symbols are installed" << endl;
+    return -1;
+  }
+  if (require_all_modules && missing_dwarf_modules > 0) {
+    cerr << "Error: " << missing_dwarf_modules
+         << " module(s) lacked DWARF debuginfo; refusing incomplete parse" << endl;
+    return -1;
   }
   for (auto dwfl: dwfls) {
     if (dwfl_getmodules(dwfl, handle_module, this, 0) != 0) {

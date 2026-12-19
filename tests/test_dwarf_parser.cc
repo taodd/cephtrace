@@ -329,7 +329,27 @@ int main() {
     std::cout << "  [PASS] Test 8: anonymous aggregate member hides inherited base member" << std::endl;
   }
 
+  // Test 9: Mixed stripped + valid DWARF modules succeed in non-strict mode
+  // (live tracing) and fail in strict mode (-j JSON export)
+  {
+    std::string stripped = tmpdir + "/libfixture_stripped_mixed.so";
+    run_cmd("cp " + so_o2 + " " + stripped + " && strip -g " + stripped);
+    DwarfParser::probes_t probes = {{"Worker::probe_target", {{"p", "value"}}}};
+
+    DwarfParser dp_live(probes, {"fixture.cc"});
+    assert(dp_live.add_module(stripped));
+    assert(dp_live.add_module(so_o2));
+    assert(dp_live.parse(/*require_all_modules=*/false) == 0);
+    assert(dp_live.mod_func2pc[get_basename(so_o2)]["Worker::probe_target"] != 0);
+
+    DwarfParser dp_strict(probes, {"fixture.cc"});
+    assert(dp_strict.add_module(stripped));
+    assert(dp_strict.add_module(so_o2));
+    assert(dp_strict.parse(/*require_all_modules=*/true) != 0);
+    std::cout << "  [PASS] Test 9: mixed stripped + valid modules (live vs strict export)" << std::endl;
+  }
+
   run_cmd("rm -rf " + tmpdir);
-  std::cout << "ALL 8 DWARF PARSER UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
+  std::cout << "ALL 9 DWARF PARSER UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }

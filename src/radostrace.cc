@@ -738,7 +738,7 @@ int main(int argc, char **argv) {
           if (!dwarfparser.add_module(bid_path(librbd_path)) ||
               !dwarfparser.add_module(bid_path(librados_path)) ||
               !dwarfparser.add_module(bid_path(libceph_common_path)) ||
-              dwarfparser.parse() != 0) {
+              dwarfparser.parse(/*require_all_modules=*/export_json) != 0) {
               return 1;
           }
       }

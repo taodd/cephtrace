@@ -74,9 +74,11 @@ class DwarfParser {
   Dwarf_CFI *cfi_eh = nullptr;
   Dwarf_Addr cfi_debug_bias = 0;
   Dwarf_Addr cfi_eh_bias = 0;
+  size_t parsed_dwarf_modules = 0;
+  size_t missing_dwarf_modules = 0;
 
  public:
-  int parse();
+  int parse(bool require_all_modules = false);
 
   DwarfParser(probes_t probes, std::vector<std::string> probe_units);
   DwarfParser(const DwarfParser &) = delete;
