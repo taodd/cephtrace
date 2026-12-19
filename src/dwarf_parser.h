@@ -47,6 +47,7 @@ class DwarfParser {
   typedef std::map<std::string, std::vector<std::vector<std::string>>> probes_t;
   mod_func2vf_t mod_func2vf;
   mod_func2pc_t mod_func2pc;
+  mod_func2pc_t mod_func2entrypc;
   mod_type_sizes_t mod_type_sizes;
   mod_member_offsets_t mod_member_offsets;
   // basename → full path on disk for every add_module() call.  Lets

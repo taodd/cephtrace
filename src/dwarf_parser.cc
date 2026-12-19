@@ -1017,8 +1017,12 @@ static int handle_function(Dwarf_Die *die, void *data) {
     // LTO optimization will not generate the low_pc/high_pc/rangs for the abstract function
     return 0;
   }
+  Dwarf_Addr entrypc = pc;
+  dp->func_entrypc(die, &entrypc);
   auto &func2pc = dp->mod_func2pc[dp->cur_mod_name];
+  auto &func2entrypc = dp->mod_func2entrypc[dp->cur_mod_name];
   func2pc[fullname] = pc;
+  func2entrypc[fullname] = entrypc;
 
   auto &func2vf = dp->mod_func2vf[dp->cur_mod_name];
   auto &vf = func2vf[fullname];
@@ -1037,6 +1041,7 @@ static int handle_function(Dwarf_Die *die, void *data) {
            << "' in " << fullname << ", skipping probes on this function"
            << endl;
       func2pc.erase(fullname);
+      func2entrypc.erase(fullname);
       func2vf.erase(fullname);
       return 0;
     }
@@ -1052,6 +1057,7 @@ static int handle_function(Dwarf_Die *die, void *data) {
            << varname << "' in " << fullname
            << ", skipping probes on this function" << endl;
       func2pc.erase(fullname);
+      func2entrypc.erase(fullname);
       func2vf.erase(fullname);
       return 0;
     }
@@ -1400,6 +1406,24 @@ void DwarfParser::export_to_json(const std::string& filename, const std::string&
         }
         module_obj["func2pc"] = pc_obj;
 
+        // Only emit raw entry addresses when they differ from func2pc
+        // (unoptimized builds where find_prologue advances past the prologue),
+        // so uretprobes still attach at the function entry after JSON round-trip.
+        json entrypc_obj = json::object();
+        auto entry_it = mod_func2entrypc.find(module);
+        if (entry_it != mod_func2entrypc.end()) {
+            const auto& f2pc = mod_func2pc[module];
+            for (const auto& func_epc : entry_it->second) {
+                auto pit = f2pc.find(func_epc.first);
+                if (pit == f2pc.end() || pit->second != func_epc.second) {
+                    entrypc_obj[func_epc.first] = func_epc.second;
+                }
+            }
+        }
+        if (!entrypc_obj.empty()) {
+            module_obj["func2entrypc"] = entrypc_obj;
+        }
+
         json type_sizes_obj = json::object();
         auto sizes_it = mod_type_sizes.find(module);
         if (sizes_it != mod_type_sizes.end()) {
@@ -1500,6 +1524,7 @@ bool DwarfParser::import_from_json(const std::string& filename, const std::strin
 
         // Clear existing data
         mod_func2pc.clear();
+        mod_func2entrypc.clear();
         mod_func2vf.clear();
         mod_type_sizes.clear();
 
@@ -1526,6 +1551,12 @@ bool DwarfParser::import_from_json(const std::string& filename, const std::strin
                 const auto& pc_obj = module_data["func2pc"];
                 for (const auto& [func_name, addr] : pc_obj.items()) {
                     mod_func2pc[key][func_name] = addr.get<Dwarf_Addr>();
+                }
+            }
+            if (module_data.contains("func2entrypc")) {
+                const auto& epc_obj = module_data["func2entrypc"];
+                for (const auto& [func_name, addr] : epc_obj.items()) {
+                    mod_func2entrypc[key][func_name] = addr.get<Dwarf_Addr>();
                 }
             }
 
@@ -1677,6 +1708,7 @@ bool DwarfParser::import_from_embedded(
 
     // Clear existing data
     mod_func2pc.clear();
+    mod_func2entrypc.clear();
     mod_func2vf.clear();
     mod_type_sizes.clear();
     mod_member_offsets.clear();

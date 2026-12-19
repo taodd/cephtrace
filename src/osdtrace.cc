@@ -1274,7 +1274,17 @@ int attach_probe(struct osdtrace_bpf *skel,
                  int v = 0) {
   std::string path_basename = get_basename(path);
   auto &func2pc = dp.mod_func2pc[path_basename];
-  size_t func_addr = func2pc[funcname];
+  size_t func_addr = 0;
+  if (is_retprobe) {
+    // Uretprobes must attach at the raw function entry where the return
+    // address is at the top of the stack, never post-prologue.
+    auto &func2entrypc = dp.mod_func2entrypc[path_basename];
+    auto eit = func2entrypc.find(funcname);
+    if (eit != func2entrypc.end() && eit->second != 0)
+      func_addr = eit->second;
+  }
+  if (func_addr == 0)
+    func_addr = func2pc[funcname];
   const char *pname = is_retprobe ? "uretprobe" : "uprobe";
   if (func_addr == 0) {
     cerr << "Warning: func_addr is zero for " << funcname << " in " << path << ", skipping " << pname << endl;
@@ -1716,31 +1726,35 @@ static const AttachEntry ATTACH_LIST[] = {
     {"OSD::enqueue_op", OP_FULL_PROBE, false, 0, false},
     {"BlueStore::log_latency", BLUESTORE_PROBE, false, 0, false},
     {"BlueStore::log_latency_fn", BLUESTORE_PROBE, false, 0, false},
-    // Allocator tracing (-A): one entry uprobe + the shared uretprobe (v=2,
-    // "<func>_v2" in func_prog) per concrete allocate() override.  A given
-    // binary only defines some of these; the rest skip with a warning.
-    {"StupidAllocator::allocate", ALLOC_PROBE, false, 0, false},
+    // Allocator tracing (-A): attach the shared uretprobe (v=2, "<func>_v2")
+    // BEFORE the entry uprobe for each concrete allocate() override. If entry
+    // attached first, a call entering in the gap would increment alloc_depth
+    // with no matching return probe, leaving that thread's depth leaked for
+    // the rest of the trace; with return first, a stray return simply sees no
+    // alloc_depth entry and exits cleanly. A given binary only defines some of
+    // these; the rest skip with a warning.
     {"StupidAllocator::allocate", ALLOC_PROBE, false, 2, true},
-    {"BitmapAllocator::allocate", ALLOC_PROBE, false, 0, false},
+    {"StupidAllocator::allocate", ALLOC_PROBE, false, 0, false},
     {"BitmapAllocator::allocate", ALLOC_PROBE, false, 2, true},
-    {"AvlAllocator::allocate", ALLOC_PROBE, false, 0, false},
+    {"BitmapAllocator::allocate", ALLOC_PROBE, false, 0, false},
     {"AvlAllocator::allocate", ALLOC_PROBE, false, 2, true},
-    {"BtreeAllocator::allocate", ALLOC_PROBE, false, 0, false},
+    {"AvlAllocator::allocate", ALLOC_PROBE, false, 0, false},
     {"BtreeAllocator::allocate", ALLOC_PROBE, false, 2, true},
-    {"Btree2Allocator::allocate", ALLOC_PROBE, false, 0, false},
+    {"BtreeAllocator::allocate", ALLOC_PROBE, false, 0, false},
     {"Btree2Allocator::allocate", ALLOC_PROBE, false, 2, true},
-    {"HybridAllocatorBase<AvlAllocator>::allocate", ALLOC_PROBE, false, 0, false},
+    {"Btree2Allocator::allocate", ALLOC_PROBE, false, 0, false},
     {"HybridAllocatorBase<AvlAllocator>::allocate", ALLOC_PROBE, false, 2, true},
-    {"HybridAllocator<AvlAllocator>::allocate", ALLOC_PROBE, false, 0, false},
+    {"HybridAllocatorBase<AvlAllocator>::allocate", ALLOC_PROBE, false, 0, false},
     {"HybridAllocator<AvlAllocator>::allocate", ALLOC_PROBE, false, 2, true},
-    {"HybridAllocator::allocate", ALLOC_PROBE, false, 0, false},
+    {"HybridAllocator<AvlAllocator>::allocate", ALLOC_PROBE, false, 0, false},
     {"HybridAllocator::allocate", ALLOC_PROBE, false, 2, true},
-    {"HybridAllocatorBase<Btree2Allocator>::allocate", ALLOC_PROBE, false, 0, false},
+    {"HybridAllocator::allocate", ALLOC_PROBE, false, 0, false},
     {"HybridAllocatorBase<Btree2Allocator>::allocate", ALLOC_PROBE, false, 2, true},
-    {"HybridAllocator<Btree2Allocator>::allocate", ALLOC_PROBE, false, 0, false},
+    {"HybridAllocatorBase<Btree2Allocator>::allocate", ALLOC_PROBE, false, 0, false},
     {"HybridAllocator<Btree2Allocator>::allocate", ALLOC_PROBE, false, 2, true},
-    {"HybridBtree2Allocator::allocate", ALLOC_PROBE, false, 0, false},
+    {"HybridAllocator<Btree2Allocator>::allocate", ALLOC_PROBE, false, 0, false},
     {"HybridBtree2Allocator::allocate", ALLOC_PROBE, false, 2, true},
+    {"HybridBtree2Allocator::allocate", ALLOC_PROBE, false, 0, false},
 };
 
 // Load the BPF skeleton, attach the probes selected by probe_mode, and poll
