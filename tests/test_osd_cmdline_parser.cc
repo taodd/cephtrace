@@ -1,8 +1,11 @@
 #include <cassert>
+#include <cstring>
 #include <iostream>
+#include <linux/types.h>
 #include <string>
 #include <vector>
 
+#include "bpf_ceph_types.h"
 #include "utils.h"
 
 int main() {
@@ -106,6 +109,35 @@ int main() {
         std::cout << "  [PASS] Test 11: LRU map entry scaling across CPU counts" << std::endl;
     }
 
-    std::cout << "ALL 11 UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
+    std::cout << "Running unit tests for ceph_osd_op definitions..." << std::endl;
+    {
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_READ));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_WRITE));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_TRUNCATE));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_MASKTRUNC));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_TRIMTRUNC));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_OMAPSETVALS));
+        assert(ceph_osd_op_extent(CEPH_OSD_OP_OMAPGETKEYS));
+        assert(!ceph_osd_op_extent(CEPH_OSD_OP_STAT));
+        assert(!ceph_osd_op_extent(CEPH_OSD_OP_CALL));
+
+        auto op_name = [](int opc) -> const char * {
+            const char *s = "???";
+#define TEST_CASE(op, opcode, str) case CEPH_OSD_OP_##op: s = str; break;
+            switch (opc) {
+            __CEPH_FORALL_OSD_OPS(TEST_CASE)
+            }
+#undef TEST_CASE
+            return s;
+        };
+        assert(std::strcmp(op_name(CEPH_OSD_OP_GET_INTERNAL_VERSIONS), "get-internal-versions") == 0);
+        assert(std::strcmp(op_name(CEPH_OSD_OP_GET_INTERNAL_VERSIONS_V2), "get-internal-versions-v2") == 0);
+        assert(std::strcmp(op_name(CEPH_OSD_OP_PG_POOL_MIGRATION_RESERVE), "pg-pool-migration-reserve") == 0);
+        assert(std::strcmp(op_name(CEPH_OSD_OP_PG_POOL_MIGRATION_RELEASE), "pg-pool-migration-release") == 0);
+        assert(std::strcmp(op_name(0xffff), "???") == 0);
+        std::cout << "  [PASS] Test 12: OSD opcodes and ceph_osd_op_extent" << std::endl;
+    }
+
+    std::cout << "ALL 12 UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

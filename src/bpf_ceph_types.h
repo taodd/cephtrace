@@ -290,6 +290,11 @@ struct VarField_Kernel {
 									    \
 	f(LIST_SNAPS,	__CEPH_OSD_OP(RD, DATA, 10),	"list-snaps")	    \
 									    \
+	/* deprecated: use GET_INTERNAL_VERSIONS_V2 instead */		    \
+	f(GET_INTERNAL_VERSIONS, __CEPH_OSD_OP(RD, DATA, 33), "get-internal-versions") \
+									    \
+	f(GET_INTERNAL_VERSIONS_V2, __CEPH_OSD_OP(RD, DATA, 34), "get-internal-versions-v2") \
+									    \
 	/* sync */							    \
 	f(SYNC_READ,	__CEPH_OSD_OP(RD, DATA, 11),	"sync_read")	    \
 									    \
@@ -394,7 +399,9 @@ struct VarField_Kernel {
 	f(PG_HITSET_GET, __CEPH_OSD_OP(RD, PG, 4),	"pg-hitset-get")    \
 	f(PGNLS,	__CEPH_OSD_OP(RD, PG, 5),	"pgnls")	    \
 	f(PGNLS_FILTER,	__CEPH_OSD_OP(RD, PG, 6),	"pgnls-filter")     \
-	f(SCRUBLS, __CEPH_OSD_OP(RD, PG, 7), "scrubls")
+	f(SCRUBLS,	__CEPH_OSD_OP(RD, PG, 7),	"scrubls")          \
+	f(PG_POOL_MIGRATION_RESERVE, __CEPH_OSD_OP(WR, PG, 8), "pg-pool-migration-reserve") \
+	f(PG_POOL_MIGRATION_RELEASE, __CEPH_OSD_OP(WR, PG, 9), "pg-pool-migration-release")
 
 enum {
 #define GENERATE_ENUM_ENTRY(op, opcode, str)	CEPH_OSD_OP_##op = (opcode),
@@ -407,16 +414,25 @@ static inline int ceph_osd_op_call(int op)
   return op == CEPH_OSD_OP_CALL;
 }
 
+/*
+ * Ops whose OSDOp.op.extent.{offset,length} fields are populated by the
+ * Ceph client. Intentionally wider than upstream ceph_osd_op_uses_extent():
+ * ObjectOperation::omap_set() and omap_get_keys() also fill op.extent so
+ * radostrace can report their payload size.
+ */
 static inline int ceph_osd_op_extent(int op)
 {
     return op == CEPH_OSD_OP_READ ||
+	   op == CEPH_OSD_OP_MAPEXT ||
+	   op == CEPH_OSD_OP_MASKTRUNC ||
 	   op == CEPH_OSD_OP_SPARSE_READ ||
 	   op == CEPH_OSD_OP_SYNC_READ ||
 	   op == CEPH_OSD_OP_WRITE ||
 	   op == CEPH_OSD_OP_WRITEFULL ||
+	   op == CEPH_OSD_OP_TRUNCATE ||
 	   op == CEPH_OSD_OP_ZERO ||
 	   op == CEPH_OSD_OP_APPEND ||
-	   op == CEPH_OSD_OP_MAPEXT ||
+	   op == CEPH_OSD_OP_TRIMTRUNC ||
 	   op == CEPH_OSD_OP_CMPEXT ||
 	   op == CEPH_OSD_OP_OMAPSETVALS ||
 	   op == CEPH_OSD_OP_OMAPGETKEYS;
