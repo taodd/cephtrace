@@ -688,11 +688,15 @@ int main(int argc, char **argv) {
   if (!export_json &&
       (check_library_deleted(process_id, "libceph-common") ||
        (!librados_path.empty() && check_library_deleted(process_id, "librados")))) {
-     cerr << "Error: Ceph library mismatch detected!" << endl;
-     cerr << "The ceph package has been upgraded on disk, but one or more processes are still using the old version in memory." << endl;
-     cerr << "Please restart the affected processes to pick up the new version." << endl;
-     return 1;
-   }
+    if (process_id > 0) {
+      cerr << "Error: Ceph library mismatch detected for PID " << process_id << "!" << endl;
+      cerr << "The ceph package has been upgraded on disk, but this process is still using the old version in memory." << endl;
+      cerr << "Please restart the affected process to pick up the new version." << endl;
+      return 1;
+    }
+    cerr << "Warning: Ceph library mismatch detected in one or more processes!" << endl;
+    cerr << "Processes still using a deleted library mapping after an upgrade will not be traced until restarted." << endl;
+  }
 
   const std::string &version_lib_path =
       !librados_path.empty() ? librados_path : libceph_common_path;
