@@ -6,6 +6,7 @@ they are offline and fast.  The module is imported directly (tox sets
 PYTHONPATH=tools); cephtrace_report has a hyphen-free name precisely so it is
 importable here.
 """
+import io
 import json
 import os
 import re
@@ -167,3 +168,84 @@ def test_runs_as_script():
         assert exc.value.code == 0
     finally:
         sys.argv = argv
+
+
+def test_radostrace_stdin_pipe(monkeypatch, capsys):
+    """Piped space-formatted radostrace rows with commas in acting set work."""
+    with open(RADOS_LOG, encoding="utf-8") as handle:
+        sample = handle.read()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(sample))
+    monkeypatch.setattr(sys, "argv", ["cephtrace_report.py"])
+    rc = cephtrace_report.main()
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "radostrace summary" in out
+    assert "latency distribution" in out
+
+
+def test_radostrace_complete_column_space_and_csv(tmp_path, capsys):
+    """Current radostrace Complete column is parsed and Complete=0 excluded."""
+    space_log = tmp_path / "rados_complete.log"
+    space_log.write_text(
+        "     pid  client     tid  pool  pg         acting  WR     size  "
+        "latency Complete     object[ops]\n"
+        "   78398    5988   57325    19  51        [1,5,8]   W     4096     "
+        "1200        1     rbd_data.1.0 [write][0, 4096]\n"
+        "   78398    5988   57326    19  51        [1,5,8]   W     4096 "
+        "50000000        0     rbd_data.1.hung [write][0, 4096]\n",
+        encoding="utf-8",
+    )
+    rc, out = _run(str(space_log), capsys)
+    assert rc == 0
+    assert "1 client ops (1 incomplete excluded)" in out
+    assert "rbd_data.1.0 [write][0, 4096]" in out
+    assert "1 rbd_data.1.0" not in out
+    assert "rbd_data.1.hung" not in out
+
+    csv_log = tmp_path / "rados_complete.csv"
+    csv_log.write_text(
+        "pid,client,tid,pool,pg,acting,WR,size,latency,Complete,object,ops,"
+        "offset,length\n"
+        '78398,5988,57325,19,51,"[1,5,8]",W,4096,1200,1,rbd_data.1.0,'
+        "[write],0,4096\n"
+        '78398,5988,57326,19,51,"[1,5,8]",W,4096,50000000,0,rbd_data.1.hung,'
+        "[write],0,4096\n",
+        encoding="utf-8",
+    )
+    html_out = tmp_path / "rados_complete.html"
+    argv = sys.argv
+    sys.argv = ["cephtrace_report.py", "--html", str(html_out), str(csv_log)]
+    try:
+        rc = cephtrace_report.main()
+    finally:
+        sys.argv = argv
+    assert rc == 0
+    payload = _embedded_json(html_out.read_text(encoding="utf-8"))
+    assert payload["summary"]["ops"] == 1
+    assert payload["summary"]["incomplete"] == 1
+    assert payload["summary"]["max"] == "1.2ms"
+    assert payload["slowest"][0]["obj"] == "rbd_data.1.0 [write]"
+
+
+def test_html_escapes_object_name_xss(tmp_path):
+    """Object names with HTML tags never flow into td.innerHTML."""
+    log = tmp_path / "xss.log"
+    log.write_text(
+        "   78398    5988   57325    19  51        [1,5,8]   W     4096     "
+        "1200        1     <img/src=x/onerror=alert(1)> [write]\n",
+        encoding="utf-8",
+    )
+    html_out = tmp_path / "xss.html"
+    argv = sys.argv
+    sys.argv = ["cephtrace_report.py", "--html", str(html_out), str(log)]
+    try:
+        rc = cephtrace_report.main()
+    finally:
+        sys.argv = argv
+    assert rc == 0
+    html = html_out.read_text(encoding="utf-8")
+    assert "td.innerHTML" not in html
+    assert "<img/src=x/onerror=alert(1)>" not in html
+    payload = _embedded_json(html)
+    assert (payload["slowest"][0]["obj"] ==
+            "<img/src=x/onerror=alert(1)> [write]")

@@ -172,6 +172,8 @@ function renderStats() {
                  ["p99", s.p99], ["max", s.max]];
   if (DATA.kind === "radostrace")
     cards.splice(1, 0, ["read / write", s.reads + " / " + s.writes]);
+  if (s.incomplete)
+    cards.push(["incomplete", s.incomplete.toLocaleString()]);
   cards.forEach(([k, v]) => box.appendChild(
     el("div", {class: "stat"},
        [el("div", {class: "v"}, [String(v)]),
@@ -294,7 +296,9 @@ function makeTable(node, cols, rows, opts) {
       if (opts.id) { tr.dataset.id = r[opts.id]; tr.classList.add("click"); }
       cols.forEach(c => {
         const td = el("td", c.cls ? {class: c.cls} : {});
-        td.innerHTML = c.fmt ? c.fmt(r[c.k], r) : r[c.k];
+        const val = c.fmt ? c.fmt(r[c.k], r) : r[c.k];
+        if (val instanceof Node) td.appendChild(val);
+        else td.textContent = val == null ? "" : String(val);
         tr.appendChild(td);
       });
       if (opts.onclick) tr.onclick = () => opts.onclick(r);
@@ -334,8 +338,8 @@ function renderSlowest() {
   } else {
     cols = [
       {h: "latency", k: "lat", fmt: fmtUs},
-      {h: "rw", k: "wr", fmt: v => '<span class="pill ' +
-        v.toLowerCase() + '">' + v + "</span>"},
+      {h: "rw", k: "wr", fmt: v => el("span", {
+        class: "pill " + (v === "W" ? "w" : "r")}, [String(v)])},
       {h: "pool", k: "pool"},
       {h: "object", k: "obj", cls: "obj"},
     ];

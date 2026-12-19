@@ -12,8 +12,8 @@ It complements - it does not replace - the two detailed analyzers:
   * analyze_radostrace_output.py iterative culprit-OSD ranking mapped to hosts
 
 To avoid a second, divergent parser, the osdtrace path reuses
-analyze_osdtrace_output.parse_line, and the radostrace path reuses
-analyze_radostrace_output.detect_file_format and the same column layout.
+analyze_osdtrace_output.parse_line, and the radostrace path follows
+analyze_radostrace_output's format detection and column layout.
 
 Usage:
     radostrace -t 30 > rados.log && ./tools/cephtrace_report.py rados.log
@@ -37,7 +37,6 @@ from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # pylint: disable=wrong-import-position,import-error
 from analyze_osdtrace_output import parse_line as parse_osd_line  # noqa: E402
-from analyze_radostrace_output import detect_file_format  # noqa: E402
 # pylint: enable=wrong-import-position,import-error
 
 # 1/8th-width cells give smooth, sub-character-resolution bars.
@@ -198,31 +197,86 @@ def report_osdtrace(rows, width):
 
 # Column layout shared with analyze_radostrace_output.py (space and CSV):
 #   0 pid  1 client  2 tid  3 pool  4 pg  5 acting  6 WR  7 size  8 latency
-#   9.. object + [ops]
-def _parse_radostrace(lines, is_csv):
-    """Parse radostrace rows into dicts: wr, size, lat, pool, obj, acting."""
+#   Current format (v1.7+): 9 Complete (0/1)  10.. object + [ops]
+#   Legacy format:          9.. object + [ops]
+def _detect_format(lines):
+    """Detect 'csv' vs 'space' from buffered lines (files or stdin)."""
+    for line in lines:
+        if not line.strip() or line.startswith(("Execution", "Version")):
+            continue
+        # Commas inside a text log's acting set are not CSV separators.
+        return "csv" if re.match(r"\s*(?:pid|\d+),", line) else "space"
+    return "space"
+
+
+def _parse_radostrace_csv(lines):
+    """Parse CSV-formatted radostrace rows."""
     rows = []
-    if is_csv:
-        for row in csv.reader(lines):
-            if len(row) < 10 or not row[8].isdigit():
-                continue
-            obj = row[9] + (" " + row[10] if len(row) > 10 and row[10] else "")
-            rows.append({"wr": row[6], "size": int(row[7]),
-                         "lat": int(row[8]), "pool": row[3], "obj": obj,
-                         "acting": [int(x) for x in re.findall(r"\d+",
-                                                               row[5])]})
-        return rows
+    has_complete = None
+    for row in csv.reader(lines):
+        if not row:
+            continue
+        if row[0].strip().lower() == "pid":
+            has_complete = (len(row) > 9 and
+                            row[9].strip().lower() == "complete")
+            continue
+        if len(row) < 10 or not row[8].isdigit():
+            continue
+        row_has_complete = (
+            has_complete if has_complete is not None
+            else (len(row) >= 12 and row[9] in ("0", "1"))
+        )
+        if row_has_complete:
+            complete = row[9] == "1"
+            obj = row[10] + (" " + row[11] if len(row) > 11 and row[11]
+                             else "")
+        else:
+            complete = True
+            obj = row[9] + (" " + row[10] if len(row) > 10 and row[10]
+                            else "")
+        rows.append({"wr": row[6], "size": int(row[7]),
+                     "lat": int(row[8]), "pool": row[3], "obj": obj,
+                     "complete": complete,
+                     "acting": [int(x) for x in re.findall(r"\d+", row[5])]})
+    return rows
+
+
+def _parse_radostrace_space(lines):
+    """Parse space-formatted radostrace rows."""
+    rows = []
+    has_complete = None
     for line in lines:
         if not line.strip() or line.startswith(("Execution", "Version")):
             continue
         parts = line.split()
+        if parts and parts[0] == "pid":
+            has_complete = len(parts) > 9 and parts[9].lower() == "complete"
+            continue
         if len(parts) < 10 or not parts[8].isdigit():
             continue
+        row_has_complete = (
+            has_complete if has_complete is not None
+            else (len(parts) >= 11 and parts[9] in ("0", "1"))
+        )
+        complete = (parts[9] == "1") if row_has_complete else True
+        obj = " ".join(parts[10:] if row_has_complete else parts[9:])
         rows.append({"wr": parts[6], "size": int(parts[7]),
                      "lat": int(parts[8]), "pool": parts[3],
-                     "obj": " ".join(parts[9:]),
+                     "obj": obj, "complete": complete,
                      "acting": [int(x) for x in re.findall(r"\d+", parts[5])]})
     return rows
+
+
+def _parse_radostrace(lines, is_csv):
+    """Parse radostrace rows into dicts: wr, size, lat, pool, obj, acting."""
+    return (_parse_radostrace_csv(lines) if is_csv
+            else _parse_radostrace_space(lines))
+
+
+def _split_completed(rows):
+    """Separate completed ops from unfinished (Complete=0) ops."""
+    completed = [r for r in rows if r.get("complete", True)]
+    return completed, len(rows) - len(completed)
 
 
 def _rados_pools(rows, bar_w):
@@ -253,22 +307,31 @@ def _rados_slow_osds(rows, bar_w):
 def report_radostrace(rows, width):
     """Print the full radostrace visual summary."""
     bar_w = _bar_width(width)
-    total = len(rows)
-    reads = sum(1 for r in rows if r["wr"] == "R")
-    writes = sum(1 for r in rows if r["wr"] == "W")
-    _heading(f"radostrace summary - {total} client ops")
+    completed, incomplete = _split_completed(rows)
+    active = completed or rows
+    total = len(active)
+    reads = sum(1 for r in active if r["wr"] == "R")
+    writes = sum(1 for r in active if r["wr"] == "W")
+    if incomplete and completed:
+        _heading(f"radostrace summary - {total} client ops "
+                 f"({incomplete} incomplete excluded)")
+    elif incomplete:
+        _heading(f"radostrace summary - {incomplete} incomplete client ops "
+                 "(no completed ops)")
+    else:
+        _heading(f"radostrace summary - {total} client ops")
     rmax = max(reads, writes) or 1
     print(f"    reads   {reads:>6}  {_bar(reads / rmax, bar_w)} "
           f"{100 * reads // total}%")
     print(f"    writes  {writes:>6}  {_bar(writes / rmax, bar_w)} "
           f"{100 * writes // total}%")
 
-    latency_histogram([r["lat"] for r in rows], bar_w, "latency")
-    _rados_pools(rows, bar_w)
-    _rados_slow_osds(rows, bar_w)
+    latency_histogram([r["lat"] for r in active], bar_w, "latency")
+    _rados_pools(active, bar_w)
+    _rados_slow_osds(active, bar_w)
 
     _heading("slowest ops")
-    for row in sorted(rows, key=lambda r: -r["lat"])[:5]:
+    for row in sorted(active, key=lambda r: -r["lat"])[:5]:
         print(f"    {_us(row['lat']):>7}  {row['wr']}  "
               f"{row['obj'][:max(20, width - 18)]}")
 
@@ -326,10 +389,16 @@ def _group_stats(groups):
 
 def _build_payload(kind, rows):
     """Compact JSON-able aggregates for the HTML template."""
+    incomplete = 0
+    if kind == "radostrace":
+        completed, incomplete = _split_completed(rows)
+        rows = completed or rows
     lats = sorted(r["lat"] for r in rows)
     summary = {"ops": len(rows), "p50": _us(_pct(lats, 50)),
                "p95": _us(_pct(lats, 95)), "p99": _us(_pct(lats, 99)),
                "max": _us(lats[-1])}
+    if incomplete:
+        summary["incomplete"] = incomplete
     payload = {"kind": kind, "summary": summary,
                "histLabels": _HIST_NAMES,
                "histOverall": _bucketize(r["lat"] for r in rows),
@@ -410,10 +479,9 @@ def main():
         path = positional[0]
         with open(path, encoding="utf-8", errors="replace") as handle:
             lines = handle.readlines()
-        is_csv = detect_file_format(path) == "csv"
     else:
         lines = sys.stdin.readlines()
-        is_csv = any("," in ln for ln in lines[:5] if ln.strip())
+    is_csv = _detect_format(lines) == "csv"
 
     kind, rows = _load(lines, is_csv)
     if not rows:
