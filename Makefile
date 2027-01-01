@@ -44,7 +44,7 @@ LIBBPF_OBJ := $(abspath $(OUTPUT)/libbpf.a)
 
 # Common objects and includes
 COMMON_OBJS := $(OUTPUT)/dwarf_parser.o $(OUTPUT)/version_utils.o
-PROG_OBJS := osdtrace radostrace kfstrace
+PROG_OBJS := osdtrace radostrace kfstrace rgwtrace
 PROG_SRCS := $(addprefix $(OSDTRACE_SRC)/,$(addsuffix .cc,$(PROG_OBJS)))
 PROG_BPF_SRCS := $(addprefix $(OSDTRACE_SRC)/,$(addsuffix .bpf.c,$(PROG_OBJS)))
 
@@ -82,14 +82,21 @@ endif
 all: $(OSDTRACE_SRC)/ceph_btf_local.h $(EMBEDDED_DWARF_HDR) $(PROG_OBJS)
 
 TEST_BIN := $(OUTPUT)/test_osd_cmdline_parser
+TEST_RGW_BIN := $(OUTPUT)/test_rgwtrace
 
 $(TEST_BIN): tests/test_osd_cmdline_parser.cc $(OSDTRACE_SRC)/utils.h | $(OUTPUT)
 	$(call msg,CXX,$@)
 	$(Q)$(CXX) $(CXXFLAGS) -I$(OSDTRACE_SRC) -o $@ $<
 
-test: $(TEST_BIN)
-	$(call msg,TEST,$<)
+$(TEST_RGW_BIN): tests/test_rgwtrace.cc $(OSDTRACE_SRC)/rgwtrace_stages.h $(OSDTRACE_SRC)/bpf_ceph_types.h | $(OUTPUT)
+	$(call msg,CXX,$@)
+	$(Q)$(CXX) $(CXXFLAGS) -I$(OSDTRACE_SRC) -o $@ $<
+
+test: $(TEST_BIN) $(TEST_RGW_BIN)
+	$(call msg,TEST,$(TEST_BIN))
 	$(Q)$(TEST_BIN)
+	$(call msg,TEST,$(TEST_RGW_BIN))
+	$(Q)$(TEST_RGW_BIN)
 
 install:
 	$(call msg,INSTALL)
@@ -131,10 +138,11 @@ CLANG_TIDY ?= clang-tidy
 TIDY_SRCS := $(OSDTRACE_SRC)/osdtrace.cc \
              $(OSDTRACE_SRC)/radostrace.cc \
              $(OSDTRACE_SRC)/kfstrace.cc \
+             $(OSDTRACE_SRC)/rgwtrace.cc \
              $(OSDTRACE_SRC)/dwarf_parser.cc \
              $(OSDTRACE_SRC)/version_utils.cc
 
-clang-tidy: $(OUTPUT)/osdtrace.skel.h $(OUTPUT)/radostrace.skel.h $(OUTPUT)/kfstrace.skel.h $(EMBEDDED_DWARF_HDR)
+clang-tidy: $(OUTPUT)/osdtrace.skel.h $(OUTPUT)/radostrace.skel.h $(OUTPUT)/kfstrace.skel.h $(OUTPUT)/rgwtrace.skel.h $(EMBEDDED_DWARF_HDR)
 	$(call msg,TIDY)
 	$(Q)for src in $(TIDY_SRCS); do \
 		printf '  %-8s %s\n' "TIDY" "$$src"; \
@@ -297,7 +305,7 @@ kfstrace: $(OUTPUT)/kfstrace.o $(OUTPUT)/version_utils.o $(OUTPUT)/kfstrace.skel
 	$(call msg,LINK,$@)
 	$(Q)$(CXX) $(CXXFLAGS) -o $(DESTDIR)$@ $< $(OUTPUT)/version_utils.o $(LIBBPF_OBJ) -lelf -lz -ldl
 
-# Apply build rule to other programs (osdtrace and radostrace)
+# Apply build rule to other programs (osdtrace, radostrace, and rgwtrace)
 $(foreach prog,$(filter-out kfstrace,$(PROG_OBJS)),$(eval $(call build_rule,$(prog))))
 
 

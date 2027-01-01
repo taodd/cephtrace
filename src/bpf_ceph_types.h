@@ -108,6 +108,39 @@ struct bluestore_lat_v {
   char name[BS_LAT_NAME_LEN];
 };
 
+#define RGW_OP_NAME_LEN 64
+#define RGW_METHOD_LEN 16
+#define RGW_BUCKET_NAME_LEN 64
+#define RGW_URI_LEN 128
+
+struct rgw_op_k {
+  __u32 pid;
+  __u32 pad;
+  __u64 req_id;
+};
+
+struct rgw_op_v {
+  __u32 pid;
+  __s32 http_ret;
+  __s32 ret;
+  __u32 pad;
+  __u64 req_id;
+  __u64 start_stamp;
+  __u64 auth_stamp;
+  __u64 perm_stamp;
+  __u64 exec_stamp;
+  __u64 commit_stamp;
+  __u64 header_stamp;
+  __u64 log_stamp;
+  __u64 finish_stamp;
+  __u64 obj_size;
+  __s64 content_length;
+  char method[RGW_METHOD_LEN];
+  char op_name[RGW_OP_NAME_LEN];
+  char bucket_name[RGW_BUCKET_NAME_LEN];
+  char uri[RGW_URI_LEN];
+};
+
 // Truncation length for object names captured from client ops and replica
 // subops; covers RBD (rbd_data.<image>.<objno>) and most CephFS/RGW data
 // objects. Longer names are cut at 63 chars.

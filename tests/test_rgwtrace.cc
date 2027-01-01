@@ -1,0 +1,309 @@
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <linux/types.h>
+#include <string>
+
+#include "rgwtrace_stages.h"
+
+namespace {
+
+constexpr uint64_t US = 1000ULL;
+
+rgw_op_v make_event() {
+  return rgw_op_v{};
+}
+
+uint64_t sum_stages(const RgwStageLatencies &s) {
+  return s.sched_us + s.auth_us + s.perm_us + s.data_us + s.exec_us + s.resp_us;
+}
+
+void assert_no_underflow(const RgwStageLatencies &s) {
+  constexpr uint64_t MAX_REASONABLE_US = 1000000000ULL;
+  assert(s.sched_us < MAX_REASONABLE_US);
+  assert(s.auth_us < MAX_REASONABLE_US);
+  assert(s.perm_us < MAX_REASONABLE_US);
+  assert(s.data_us < MAX_REASONABLE_US);
+  assert(s.exec_us < MAX_REASONABLE_US);
+  assert(s.resp_us < MAX_REASONABLE_US);
+  assert(s.total_us < MAX_REASONABLE_US);
+}
+
+void test_format_rgw_op_name() {
+  std::cout << "Running unit tests for format_rgw_op_name..." << std::endl;
+
+  assert(format_rgw_op_name("21RGWPutObj_ObjStore_S3") == "PutObj");
+  assert(format_rgw_op_name("21RGWGetObj_ObjStore_S3") == "GetObj");
+  assert(format_rgw_op_name("24RGWGetObj_ObjStore_SWIFT") == "GetObj");
+  assert(format_rgw_op_name("19RGWStatObj_ObjStore") == "StatObj");
+  assert(format_rgw_op_name("_ZN3rgw25RGWListBucket_ObjStore_S3E") == "ListBucket");
+  assert(format_rgw_op_name("rgw::RGWListBucket_ObjStore_S3") == "ListBucket");
+  assert(format_rgw_op_name("RGWCreateBucket") == "CreateBucket");
+  assert(format_rgw_op_name("RGW_DeleteObj") == "DeleteObj");
+  assert(format_rgw_op_name("") == "-");
+  assert(format_rgw_op_name(nullptr) == "-");
+
+  std::cout << "  [PASS] format_rgw_op_name" << std::endl;
+}
+
+void test_format_rgw_target() {
+  std::cout << "Running unit tests for format_rgw_target..." << std::endl;
+
+  assert(format_rgw_target("bkt", "/bkt/path/to/obj") == "bkt/path/to/obj");
+  assert(format_rgw_target("bkt", "/bkt/obj") == "bkt/obj");
+  assert(format_rgw_target("bkt", "/swift/v1/AUTH_abc/bkt/obj") == "bkt/obj");
+  assert(format_rgw_target("bkt", "/bkt") == "bkt");
+  assert(format_rgw_target("bkt", "/bkt/") == "bkt");
+  assert(format_rgw_target("", "/") == "/");
+  assert(format_rgw_target("", "") == "-");
+
+  // Control and whitespace sanitization.
+  std::string sanitized_bkt = format_rgw_target("my\nbkt", "/my\nbkt/a b\tc\x7f");
+  assert(sanitized_bkt.find('\n') == std::string::npos);
+  assert(sanitized_bkt.find(' ') == std::string::npos);
+  assert(sanitized_bkt.find('\t') == std::string::npos);
+  assert(sanitized_bkt.find('\x7f') == std::string::npos);
+  for (unsigned char c : sanitized_bkt) {
+    assert(c > 0x20 && c < 0x7f);
+  }
+
+  std::string sanitized_uri = format_rgw_target("", "/path with\r\nctrl\x01");
+  for (unsigned char c : sanitized_uri) {
+    assert(c > 0x20 && c < 0x7f);
+  }
+
+  std::cout << "  [PASS] format_rgw_target" << std::endl;
+}
+
+void test_compute_rgw_stage_latencies() {
+  std::cout << "Running unit tests for compute_rgw_stage_latencies..." << std::endl;
+
+  // 1. Metadata op (CreateBucket / ListBucket): data_us == 0, exec_us == header - exec.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 110 * US;
+    ev.perm_stamp   = 130 * US;
+    ev.exec_stamp   = 150 * US;
+    ev.header_stamp = 210 * US;
+    ev.log_stamp    = 220 * US;
+    ev.finish_stamp = 240 * US;
+
+    auto s1 = compute_rgw_stage_latencies(ev, "CreateBucket", 200);
+    assert(s1.sched_us == 10);
+    assert(s1.auth_us == 20);
+    assert(s1.perm_us == 20);
+    assert(s1.data_us == 0);
+    assert(s1.exec_us == 60);
+    assert(s1.resp_us == 30);
+    assert(s1.total_us == 140);
+    assert(sum_stages(s1) == s1.total_us);
+
+    auto s2 = compute_rgw_stage_latencies(ev, "ListBucket", 200);
+    assert(s2.data_us == 0);
+    assert(s2.exec_us == 60);
+    assert(sum_stages(s2) == s2.total_us);
+    std::cout << "  [PASS] Test 1: Metadata op" << std::endl;
+  }
+
+  // 2. Data PUT with commit: data_us == commit - exec, exec_us == header - commit.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 105 * US;
+    ev.perm_stamp   = 120 * US;
+    ev.exec_stamp   = 130 * US;
+    ev.commit_stamp = 280 * US;
+    ev.header_stamp = 330 * US;
+    ev.log_stamp    = 340 * US;
+    ev.finish_stamp = 350 * US;
+
+    auto s = compute_rgw_stage_latencies(ev, "PutObj", 200);
+    assert(s.sched_us == 5);
+    assert(s.auth_us == 15);
+    assert(s.perm_us == 10);
+    assert(s.data_us == 150);
+    assert(s.exec_us == 50);
+    assert(s.resp_us == 20);
+    assert(s.total_us == 250);
+    assert(sum_stages(s) == s.total_us);
+    std::cout << "  [PASS] Test 2: Data PUT with commit" << std::endl;
+  }
+
+  // 3. Data PUT aborted mid-upload (commit_stamp == 0): data_us == header - exec, exec_us == 0.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 110 * US;
+    ev.perm_stamp   = 125 * US;
+    ev.exec_stamp   = 140 * US;
+    ev.commit_stamp = 0;
+    ev.header_stamp = 290 * US;
+    ev.finish_stamp = 310 * US;
+
+    auto s = compute_rgw_stage_latencies(ev, "PutObj", 400);
+    assert(s.sched_us == 10);
+    assert(s.auth_us == 15);
+    assert(s.perm_us == 15);
+    assert(s.data_us == 150);
+    assert(s.exec_us == 0);
+    assert(s.resp_us == 20);
+    assert(s.total_us == 210);
+    assert(sum_stages(s) == s.total_us);
+    std::cout << "  [PASS] Test 3: Data PUT aborted mid-upload" << std::endl;
+  }
+
+  // 4. Data GET 200: exec_us == header - exec, data_us == log - header.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 110 * US;
+    ev.perm_stamp   = 120 * US;
+    ev.exec_stamp   = 135 * US;
+    ev.header_stamp = 185 * US;
+    ev.log_stamp    = 305 * US;
+    ev.finish_stamp = 320 * US;
+
+    auto s = compute_rgw_stage_latencies(ev, "GetObj", 200);
+    assert(s.sched_us == 10);
+    assert(s.auth_us == 10);
+    assert(s.perm_us == 15);
+    assert(s.exec_us == 50);
+    assert(s.data_us == 120);
+    assert(s.resp_us == 15);
+    assert(s.total_us == 220);
+    assert(sum_stages(s) == s.total_us);
+    std::cout << "  [PASS] Test 4: Data GET 200" << std::endl;
+  }
+
+  // 5. Data GET 404: data_us == 0, exec_us == header - exec.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 108 * US;
+    ev.perm_stamp   = 120 * US;
+    ev.exec_stamp   = 130 * US;
+    ev.header_stamp = 170 * US;
+    ev.log_stamp    = 180 * US;
+    ev.finish_stamp = 190 * US;
+
+    auto s = compute_rgw_stage_latencies(ev, "GetObj", 404);
+    assert(s.data_us == 0);
+    assert(s.exec_us == 40);
+    assert(s.resp_us == 20);
+    assert(s.total_us == 90);
+    assert(sum_stages(s) == s.total_us);
+    std::cout << "  [PASS] Test 5: Data GET 404" << std::endl;
+  }
+
+  // 6. StatObj / HEAD 200: data_us == 0, exec_us == header - exec.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 105 * US;
+    ev.perm_stamp   = 115 * US;
+    ev.exec_stamp   = 125 * US;
+    ev.header_stamp = 165 * US;
+    ev.log_stamp    = 175 * US;
+    ev.finish_stamp = 185 * US;
+
+    auto s = compute_rgw_stage_latencies(ev, "StatObj", 200);
+    assert(s.data_us == 0);
+    assert(s.exec_us == 40);
+    assert(s.resp_us == 20);
+    assert(s.total_us == 85);
+    assert(sum_stages(s) == s.total_us);
+    std::cout << "  [PASS] Test 6: StatObj / HEAD 200" << std::endl;
+  }
+
+  // 7. Early 403 auth failure: perm_us == exec_us == data_us == 0,
+  //    auth_us == header - auth, resp_us == finish - header.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 112 * US;
+    ev.perm_stamp   = 0;
+    ev.exec_stamp   = 0;
+    ev.header_stamp = 152 * US;
+    ev.finish_stamp = 172 * US;
+
+    auto s = compute_rgw_stage_latencies(ev, "PutObj", 403);
+    assert(s.sched_us == 12);
+    assert(s.auth_us == 40);
+    assert(s.perm_us == 0);
+    assert(s.exec_us == 0);
+    assert(s.data_us == 0);
+    assert(s.resp_us == 20);
+    assert(s.total_us == 72);
+    assert(sum_stages(s) == s.total_us);
+    std::cout << "  [PASS] Test 7: Early 403 auth failure" << std::endl;
+  }
+
+  // 8. Unauthenticated op without Strategy::apply: auth_us == 0, sched_us == perm - start.
+  {
+    rgw_op_v ev = make_event();
+    ev.start_stamp  = 100 * US;
+    ev.auth_stamp   = 0;
+    ev.perm_stamp   = 130 * US;
+    ev.exec_stamp   = 145 * US;
+    ev.header_stamp = 195 * US;
+    ev.finish_stamp = 210 * US;
+
+    auto s = compute_rgw_stage_latencies(ev, "GetObj", 200);
+    assert(s.auth_us == 0);
+    assert(s.sched_us == 30);
+    assert(s.perm_us == 15);
+    assert(s.exec_us == 50);
+    assert(s.data_us == 15);
+    assert(s.resp_us == 0);
+    assert(s.total_us == 110);
+    assert(sum_stages(s) == s.total_us);
+    std::cout << "  [PASS] Test 8: Unauthenticated op" << std::endl;
+  }
+
+  // 9. Out-of-order and zero timestamp underflow immunity.
+  {
+    // All zeros.
+    rgw_op_v zero_ev = make_event();
+    auto sz = compute_rgw_stage_latencies(zero_ev, "PutObj", 200);
+    assert_no_underflow(sz);
+    assert(sz.total_us == 0);
+    assert(sum_stages(sz) == sz.total_us);
+
+    // Finish before start.
+    rgw_op_v rev_ev = make_event();
+    rev_ev.start_stamp  = 500 * US;
+    rev_ev.finish_stamp = 100 * US;
+    auto sr = compute_rgw_stage_latencies(rev_ev, "GetObj", 200);
+    assert_no_underflow(sr);
+    assert(sr.total_us == 0);
+    assert(sum_stages(sr) == sr.total_us);
+
+    // Mixed out-of-order intermediate timestamps.
+    rgw_op_v ooo_ev = make_event();
+    ooo_ev.start_stamp  = 100 * US;
+    ooo_ev.auth_stamp   = 50 * US;
+    ooo_ev.perm_stamp   = 300 * US;
+    ooo_ev.exec_stamp   = 200 * US;
+    ooo_ev.commit_stamp = 150 * US;
+    ooo_ev.header_stamp = 450 * US;
+    ooo_ev.log_stamp    = 400 * US;
+    ooo_ev.finish_stamp = 600 * US;
+    auto so = compute_rgw_stage_latencies(ooo_ev, "PutObj", 200);
+    assert_no_underflow(so);
+    assert(so.total_us == 500);
+    assert(sum_stages(so) == so.total_us);
+
+    std::cout << "  [PASS] Test 9: Underflow immunity" << std::endl;
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_format_rgw_op_name();
+  test_format_rgw_target();
+  test_compute_rgw_stage_latencies();
+  std::cout << "ALL RGWTRACE UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
+  return 0;
+}

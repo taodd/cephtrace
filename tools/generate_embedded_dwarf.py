@@ -16,6 +16,7 @@ def load_json_files(base_dir):
     """Load and categorize all JSON files by trace type."""
     osdtrace = []
     radostrace = []
+    rgwtrace = []
 
     for json_path in sorted(Path(base_dir).rglob("*.json")):
         try:
@@ -34,8 +35,10 @@ def load_json_files(base_dir):
             osdtrace.append(data)
         elif "radostrace" in rel:
             radostrace.append(data)
+        elif "rgwtrace" in rel:
+            rgwtrace.append(data)
 
-    return osdtrace, radostrace
+    return osdtrace, radostrace, rgwtrace
 
 
 def is_module_entry(val):
@@ -208,7 +211,7 @@ def generate_version_entry(data, indent="    "):
     return "\n".join(lines)
 
 
-def generate_header(osdtrace, radostrace, limits):
+def generate_header(osdtrace, radostrace, rgwtrace, limits):
     """Generate the complete C++ header file."""
     (
         max_modules,
@@ -331,6 +334,28 @@ struct EmbeddedVersion {{
         f" = {n_rados};\n\n"
     )
 
+    # Generate rgwtrace data
+    n_rgw = len(rgwtrace)
+    if n_rgw == 0:
+        header += (
+            "static const EmbeddedVersion* const"
+            " EMBEDDED_RGWTRACE_VERSIONS = nullptr;\n"
+            "static const int EMBEDDED_RGWTRACE_COUNT = 0;\n\n"
+        )
+    else:
+        header += (
+            "static const EmbeddedVersion"
+            " EMBEDDED_RGWTRACE_VERSIONS[] = {\n"
+        )
+        for data in rgwtrace:
+            header += generate_version_entry(data)
+            header += "\n"
+        header += "};\n\n"
+        header += (
+            "static const int EMBEDDED_RGWTRACE_COUNT"
+            f" = {n_rgw};\n\n"
+        )
+
     header += """\
 #endif // EMBEDDED_DWARF_DATA_H
 """
@@ -347,12 +372,13 @@ def main():
         print(f"Error: {files_dir} not found", file=sys.stderr)
         sys.exit(1)
 
-    osdtrace, radostrace = load_json_files(files_dir)
+    osdtrace, radostrace, rgwtrace = load_json_files(files_dir)
     n_osd = len(osdtrace)
     n_rados = len(radostrace)
-    print(f"Loaded {n_osd} osdtrace + {n_rados} radostrace JSON files")
+    n_rgw = len(rgwtrace)
+    print(f"Loaded {n_osd} osdtrace + {n_rados} radostrace + {n_rgw} rgwtrace JSON files")
 
-    all_data = osdtrace + radostrace
+    all_data = osdtrace + radostrace + rgwtrace
     limits = analyze_limits(all_data)
     print(
         f"Limits: modules={limits[0]},"
@@ -363,7 +389,7 @@ def main():
         f" member_offsets={limits[5]}"
     )
 
-    header = generate_header(osdtrace, radostrace, limits)
+    header = generate_header(osdtrace, radostrace, rgwtrace, limits)
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(header)

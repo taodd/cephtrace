@@ -66,6 +66,18 @@ Trace kernel-level CephFS and RBD operations:
 - Kernel RBD volume latency debugging
 - Kernel client troubleshooting
 
+### 🔹 [rgwtrace](doc/rgwtrace.md) - RADOS Gateway Request Tracing
+
+Trace `radosgw` S3 and Swift requests with per-stage latency breakdown:
+- Coroutine-safe entry-only uprobes keyed by `(pid, req_id)` (no uretprobes)
+- Per-request stages: `sched`, `auth`, `perm`, `data`, `exec`, `resp`, and `total`
+- In-kernel tail-latency filtering (`-l`) and optional CSV export (`-o`)
+
+**Perfect for:**
+- Diagnosing slow S3/Swift API requests
+- Separating auth/permission overhead from data transfer and backend execution
+- Tracing native and containerized `radosgw` daemons without restarts
+
 ## 🚀 Quick Start
 
 **Example: Trace a VM's Ceph Operations from the Host**
@@ -127,6 +139,7 @@ See cephtrace in action troubleshooting real performance issues.
 | **osdtrace** | OSD-side tracing with detailed latency breakdown | [Guide](doc/osdtrace.md) |
 | **radostrace** | Client-side librados operation tracing | [Guide](doc/radostrace.md) |
 | **kfstrace** | Kernel client (CephFS/RBD) tracing | [Guide](doc/kfstrace.md) |
+| **rgwtrace** | RADOS Gateway (S3/Swift) request tracing | [Guide](doc/rgwtrace.md) |
 | **DWARF Files** | Managing debug information for tracing | [Guide](doc/dwarf-json-files.md) |
 
 ### 📊 Analysis & Tools
