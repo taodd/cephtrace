@@ -368,6 +368,18 @@ void test_rgw_bg_quota() {
   std::cout << "  [PASS] rgw bg quota formatting" << std::endl;
 }
 
+void test_rgw_bg_usage() {
+  std::cout << "Running unit tests for rgw bg usage formatting..." << std::endl;
+  assert(std::string(rgw_bg_activity_name(RGW_BG_USAGE)) == "usage");
+
+  rgw_bg_v ev = {};
+  ev.bg_type = RGW_BG_USAGE;
+  assert(format_rgw_bg_target(ev) == "usage_log");
+  std::snprintf(ev.target, sizeof(ev.target), "usage.1");
+  assert(format_rgw_bg_target(ev) == "usage.1");
+  std::cout << "  [PASS] rgw bg usage formatting" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -379,6 +391,7 @@ int main() {
   test_rgw_bg_reshard();
   test_rgw_bg_objexp();
   test_rgw_bg_quota();
+  test_rgw_bg_usage();
   std::cout << "ALL RGWTRACE UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }

@@ -255,6 +255,8 @@ inline std::string format_rgw_bg_target(const struct rgw_bg_v &ev) {
       return target.empty() ? (subtarget.empty() ? "-" : subtarget) : target;
     case RGW_BG_QUOTA:
       return target.empty() ? "-" : target;
+    case RGW_BG_USAGE:
+      return target.empty() ? "usage_log" : target;
     default:
       (void)subtarget;
       return target.empty() ? "-" : target;
