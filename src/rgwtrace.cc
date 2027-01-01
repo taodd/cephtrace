@@ -837,12 +837,38 @@ static int resolve_trace_targets(TraceTarget &target) {
            << " (found: " << target.rgw_path << ")" << endl;
       return 1;
     }
-    for (auto it = std::next(process_ids.begin()); it != process_ids.end(); ++it) {
-      std::string pid_exe = get_exe_path_for_pid(*it);
-      if (pid_exe.empty() || pid_exe != target.rgw_path) {
-        cerr << "Error: Process ID " << *it << " is running a different executable"
-             << " (expected " << target.rgw_path << ", got " << pid_exe << ")" << endl;
+    if (process_ids.size() > 1) {
+      std::string first_build_id =
+          get_elf_build_id(proc_root_path(first_pid, target.rgw_path));
+      if (first_build_id.empty()) {
+        cerr << "Error: could not read ELF build-id for PID " << first_pid
+             << "; cannot verify that explicit -p PIDs share the same build."
+             << endl;
         return 1;
+      }
+      for (auto it = std::next(process_ids.begin()); it != process_ids.end();
+           ++it) {
+        std::string pid_exe = get_exe_path_for_pid(*it);
+        if (pid_exe.empty() || pid_exe != target.rgw_path) {
+          cerr << "Error: Process ID " << *it
+               << " is running a different executable"
+               << " (expected " << target.rgw_path << ", got " << pid_exe
+               << ")" << endl;
+          return 1;
+        }
+        std::string pid_build_id = get_elf_build_id(proc_root_path(*it, pid_exe));
+        if (pid_build_id.empty()) {
+          cerr << "Error: could not read ELF build-id for PID " << *it
+               << "; cannot verify that explicit -p PIDs share the same build."
+               << endl;
+          return 1;
+        }
+        if (pid_build_id != first_build_id) {
+          cerr << "Error: Process ID " << *it << " has a different build-id"
+               << " than PID " << first_pid
+               << "; -p cannot trace multiple builds in one run." << endl;
+          return 1;
+        }
       }
     }
   } else {
@@ -878,10 +904,86 @@ static int resolve_trace_targets(TraceTarget &target) {
   return 0;
 }
 
+static std::string run_cmd_first_line(const std::string &cmd) {
+  FILE *pipe = popen(cmd.c_str(), "r");
+  if (!pipe) return "";
+  char buf[256];
+  std::string out;
+  if (fgets(buf, sizeof(buf), pipe) != nullptr) {
+    out = buf;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+      out.pop_back();
+    }
+  }
+  int rc = pclose(pipe);
+  if (rc != 0) return "";
+  return out;
+}
+
+static std::string get_target_package_version(const TraceTarget &target) {
+  if (!target.pids.empty()) {
+    int pid = *target.pids.begin();
+    std::string self_ns = get_mnt_ns(getpid());
+    std::string proc_ns = get_mnt_ns(pid);
+    if (self_ns.empty() || proc_ns.empty()) {
+      return "unknown";
+    }
+    if (self_ns != proc_ns) {
+      std::string root = "/proc/" + std::to_string(pid) + "/root";
+      std::string dpkg_dir = root + "/var/lib/dpkg";
+      if (access("/usr/bin/dpkg-query", X_OK) == 0 &&
+          access((dpkg_dir + "/status").c_str(), R_OK) == 0) {
+        for (const char *pkg : {"radosgw", "ceph-common"}) {
+          std::string cmd = "dpkg-query --admindir=" + dpkg_dir +
+                            " -W -f='${Version}' " + pkg + " 2>/dev/null";
+          std::string ver = run_cmd_first_line(cmd);
+          if (!ver.empty()) return ver;
+        }
+      }
+      std::string rpm_dir = root + "/var/lib/rpm";
+      if (access("/usr/bin/rpm", X_OK) == 0 &&
+          access(rpm_dir.c_str(), R_OK) == 0) {
+        for (const char *pkg : {"ceph-radosgw", "ceph-common"}) {
+          std::string cmd = "rpm --dbpath=" + rpm_dir + " -q " + pkg +
+                            " --queryformat '%{EPOCH}:%{VERSION}-%{RELEASE}' 2>/dev/null";
+          std::string ver = run_cmd_first_line(cmd);
+          if (!ver.empty() && ver.find("not installed") == std::string::npos) {
+            return ver;
+          }
+        }
+      }
+      std::string build_id = get_elf_build_id(proc_root_path(pid, target.rgw_path));
+      std::string matched;
+      if (!build_id.empty() &&
+          DwarfParser::is_embedded_traceable(
+              {{get_basename(target.rgw_path), build_id}}, "rgwtrace",
+              &matched) &&
+          !matched.empty()) {
+        return matched;
+      }
+      return "unknown";
+    }
+  }
+  return get_package_version(target.rgw_path);
+}
+
 static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) {
-  if (!export_json && check_executable_deleted(-1, "radosgw")) {
-    cerr << "Warning: Found radosgw processes running with deleted/old executables." << endl;
-    return 1;
+  if (!export_json) {
+    bool has_deleted = false;
+    if (target.pids.empty()) {
+      has_deleted = check_executable_deleted(-1, "radosgw");
+    } else {
+      for (int pid : target.pids) {
+        if (check_executable_deleted(pid, "radosgw")) {
+          has_deleted = true;
+          break;
+        }
+      }
+    }
+    if (has_deleted) {
+      cerr << "Warning: Found radosgw processes running with deleted/old executables." << endl;
+      return 1;
+    }
   }
 
   if (import_json) {
@@ -889,7 +991,7 @@ static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) 
     if (skip_version_check) {
       clog << "Skipping version check as requested" << endl;
     } else {
-      version = get_package_version(target.rgw_path);
+      version = get_target_package_version(target);
       if (version == "unknown") {
         cerr << "Could not determine current package version for radosgw" << endl;
         return 1;
@@ -913,10 +1015,7 @@ static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) 
       // Loaded embedded DWARF data.
     } else {
       clog << "Start to parse dwarf info" << endl;
-      const std::string &dwarf_path =
-          (access(target.rgw_path.c_str(), R_OK) == 0) ? target.rgw_path
-                                                       : buildid_path;
-      dwarfparser.add_module(dwarf_path);
+      dwarfparser.add_module(buildid_path);
       dwarfparser.parse();
     }
   }
@@ -924,11 +1023,7 @@ static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) 
 }
 
 static int do_export_json(DwarfParser &dwarfparser, const TraceTarget &target) {
-  std::string pkg_path = target.rgw_path;
-  if (access(pkg_path.c_str(), R_OK) != 0 && !target.pids.empty()) {
-    pkg_path = proc_root_path(*target.pids.begin(), target.rgw_path);
-  }
-  std::string version = get_package_version(pkg_path);
+  std::string version = get_target_package_version(target);
   if (version != "unknown") {
     clog << "Detected package version: " << version << endl;
   } else {
@@ -1002,6 +1097,10 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
            << " failed to attach to " << target.rgw_path << endl;
       return 1;
     }
+  }
+  if (links.empty()) {
+    cerr << "Error: no probes attached to " << target.rgw_path << endl;
+    return 1;
   }
 
   if (csv_enabled) {
