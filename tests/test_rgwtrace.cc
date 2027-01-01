@@ -329,6 +329,22 @@ void test_rgw_bg_lc() {
   std::cout << "  [PASS] rgw bg lc formatting" << std::endl;
 }
 
+void test_rgw_bg_reshard() {
+  std::cout << "Running unit tests for rgw bg reshard formatting..." << std::endl;
+  assert(std::string(rgw_bg_activity_name(RGW_BG_RESHARD)) == "reshard");
+
+  rgw_bg_v ev = {};
+  ev.bg_type = RGW_BG_RESHARD;
+  std::snprintf(ev.target, sizeof(ev.target), "reshard-bkt");
+  ev.shard_id = 1;
+  ev.count = 11;
+  assert(format_rgw_bg_target(ev) == "reshard-bkt (1->11 shards)");
+
+  ev.shard_id = 0;
+  assert(format_rgw_bg_target(ev) == "reshard-bkt");
+  std::cout << "  [PASS] rgw bg reshard formatting" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -337,6 +353,7 @@ int main() {
   test_compute_rgw_stage_latencies();
   test_rgw_bg_gc();
   test_rgw_bg_lc();
+  test_rgw_bg_reshard();
   std::cout << "ALL RGWTRACE UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }

@@ -238,6 +238,16 @@ inline std::string format_rgw_bg_target(const struct rgw_bg_v &ev) {
       }
       return tenant.empty() ? bucket : (tenant + "/" + bucket);
     }
+    case RGW_BG_RESHARD: {
+      if (target.empty()) {
+        return "-";
+      }
+      if (ev.shard_id > 0 && ev.count > 0) {
+        return target + " (" + std::to_string(ev.shard_id) + "->" +
+               std::to_string(ev.count) + " shards)";
+      }
+      return target;
+    }
     default:
       (void)subtarget;
       return target.empty() ? "-" : target;
