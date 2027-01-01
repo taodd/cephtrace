@@ -71,6 +71,7 @@ Trace kernel-level CephFS and RBD operations:
 Trace `radosgw` S3 and Swift requests with per-stage latency breakdown:
 - Coroutine-safe entry-only uprobes keyed by `(pid, req_id)` (no uretprobes)
 - Per-request stages: `sched`, `auth`, `perm`, `data`, `exec`, `resp`, and `total`
+- Internal background activity tracing (`-b` / `-B`): `gc`, `lc`, `reshard`, `objexp`, `quota`, `usage`, and `notify`
 - In-kernel tail-latency filtering (`-l`) and optional CSV export (`-o`)
 
 **Perfect for:**

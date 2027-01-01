@@ -14,7 +14,7 @@ trace Ceph RADOS Gateway (radosgw) S3 and Swift ops
 SYNOPSIS
 ========
 
-| **rgwtrace** [-p <pid>] [-a] [-l <milliseconds>] [-t <seconds>] [-o [filename]] [-j <filename>] [-i <filename>] [--skip-version-check] [--list] [--list-embedded] [-V] [-h]
+| **rgwtrace** [-p <pid>] [-a] [-b|-B] [-l <milliseconds>] [-t <seconds>] [-o [filename]] [-j <filename>] [-i <filename>] [--skip-version-check] [--list] [--list-embedded] [-V] [-h]
 
 
 DESCRIPTION
@@ -43,6 +43,15 @@ OPTIONS
 
    Trace all traceable **radosgw** processes on the host (native and
    containerized)
+
+-b, --background
+
+   Trace internal **radosgw** background activities only (gc, lc, reshard,
+   objexp, quota, usage, notify)
+
+-B, --with-background
+
+   Trace both foreground client requests and internal background activities
 
 -l, --latency <milliseconds>
 

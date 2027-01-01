@@ -582,3 +582,51 @@ int uretprobe_usage_flush_exit(struct pt_regs *ctx) {
   submit_bg_event(&key, vp);
   return 0;
 }
+
+SEC("uprobe")
+int uprobe_notif_batch_enter(struct pt_regs *ctx) {
+  char comm[16] = {};
+  bpf_get_current_comm(&comm, sizeof(comm));
+  if (comm[0] != 'n' || comm[1] != 'o' || comm[2] != 't' ||
+      comm[3] != 'i' || comm[4] != 'f') {
+    return 0;
+  }
+
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL)
+    return 0;
+
+  vp->pid = key.pid;
+  vp->tid = key.tid;
+  vp->bg_type = RGW_BG_NOTIFY;
+  vp->start_stamp = bpf_ktime_get_boot_ns();
+  vp->count = 0;
+  vp->shard_id = -1;
+  read_hprobe_std_string(ctx, 160, 161, vp->target, RGW_BG_TARGET_LEN);
+  read_hprobe_std_string(ctx, 162, 163, vp->subtarget, RGW_BUCKET_NAME_LEN);
+  return 0;
+}
+
+SEC("uprobe")
+int uprobe_notif_batch_done(struct pt_regs *ctx) {
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL || vp->bg_type != RGW_BG_NOTIFY)
+    return 0;
+
+  __u64 cnt = 0;
+  read_hprobe_scalar_u64(ctx, 165, &cnt);
+  vp->count = cnt;
+  vp->finish_stamp = bpf_ktime_get_boot_ns();
+  vp->ret = 0;
+  submit_bg_event(&key, vp);
+  return 0;
+}

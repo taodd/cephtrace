@@ -45,7 +45,8 @@ static const std::vector<std::string> probe_units = {
     "rgw_common.cc", "rgw_auth.cc", "rgw_process.cc",
     "rgw_putobj_processor.cc", "rgw_rest.cc", "rgw_log.cc",
     "rgw_gc.cc", "cls_refcount_client.cc", "cls_rgw_client.cc", "rgw_reshard.cc",
-    "rgw_object_expirer_core.cc", "rgw_quota.cc", "rgw_rados.cc"};
+    "rgw_object_expirer_core.cc", "rgw_quota.cc", "rgw_rados.cc",
+    "rgw_pubsub_push.cc", "cls_2pc_queue_client.cc"};
 
 static const std::map<std::string, int> func_id = {
     {"req_state::req_state", 0},
@@ -63,7 +64,9 @@ static const std::map<std::string, int> func_id = {
     {"RGWReshard::process_entry", 120},
     {"RGWObjectExpirer::garbage_single_object", 130},
     {"RGWOwnerStatsCache::sync_bucket", 140},
-    {"RGWRados::cls_obj_usage_log_add", 150}};
+    {"RGWRados::cls_obj_usage_log_add", 150},
+    {"RGWPubSubEndpoint::create", 160},
+    {"cls_2pc_queue_remove_entries", 165}};
 
 static const DwarfParser::probes_t rgw_probes = {
     {"req_state::req_state", {{"id"}}},
@@ -110,7 +113,13 @@ static const DwarfParser::probes_t rgw_probes = {
       {"b", "name", "_M_dataplus", "_M_p"}}},
     {"RGWRados::cls_obj_usage_log_add",
      {{"oid", "_M_string_length"},
-      {"oid", "_M_dataplus", "_M_p"}}}};
+      {"oid", "_M_dataplus", "_M_p"}}},
+    {"RGWPubSubEndpoint::create",
+     {{"topic", "_M_string_length"},
+      {"topic", "_M_dataplus", "_M_p"},
+      {"endpoint", "_M_string_length"},
+      {"endpoint", "_M_dataplus", "_M_p"}}},
+    {"cls_2pc_queue_remove_entries", {{"entries_to_remove"}}}};
 
 static int rb_drops_fd = -1;
 static uint64_t threshold_ms = 0;
@@ -648,6 +657,10 @@ static const AttachSpec ATTACH_LIST[] = {
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_usage_flush_enter; }},
     {"RGWRados::cls_obj_usage_log_add", RGW_PROBE_BG, true, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_usage_flush_exit; }},
+    {"RGWPubSubEndpoint::create", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_notif_batch_enter; }},
+    {"cls_2pc_queue_remove_entries", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_notif_batch_done; }},
 };
 
 static int attach_probe_spec(

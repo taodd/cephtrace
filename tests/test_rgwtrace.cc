@@ -380,6 +380,18 @@ void test_rgw_bg_usage() {
   std::cout << "  [PASS] rgw bg usage formatting" << std::endl;
 }
 
+void test_rgw_bg_notify() {
+  std::cout << "Running unit tests for rgw bg notify formatting..." << std::endl;
+  assert(std::string(rgw_bg_activity_name(RGW_BG_NOTIFY)) == "notify");
+
+  rgw_bg_v ev = {};
+  ev.bg_type = RGW_BG_NOTIFY;
+  std::snprintf(ev.target, sizeof(ev.target), "arn:aws:sns:default::t1");
+  std::snprintf(ev.subtarget, sizeof(ev.subtarget), "http://127.0.0.1:19090");
+  assert(format_rgw_bg_target(ev) == "arn:aws:sns:default::t1 -> http://127.0.0.1:19090");
+  std::cout << "  [PASS] rgw bg notify formatting" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -392,6 +404,7 @@ int main() {
   test_rgw_bg_objexp();
   test_rgw_bg_quota();
   test_rgw_bg_usage();
+  test_rgw_bg_notify();
   std::cout << "ALL RGWTRACE UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }

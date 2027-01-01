@@ -49,7 +49,27 @@ sudo ./rgwtrace -a
 
 # Capture only slow requests (>= 50 ms) for 60 seconds and save CSV
 sudo ./rgwtrace -a -l 50 -t 60 -o slow_rgw.csv
+
+# Trace internal RGW background activities only (gc, lc, reshard, objexp, quota, usage, notify)
+sudo ./rgwtrace -p <radosgw-pid> -b
+
+# Trace both client requests and internal background activities
+sudo ./rgwtrace -p <radosgw-pid> -B
 ```
+
+## Background Activities (`-b` / `-B`)
+
+| Activity | Probe(s) | Reported `items` | Reported `target` |
+|----------|----------|------------------|-------------------|
+| `gc` | `RGWGC::process(int index, ...)`, `cls_refcount_put` | Refcount removals scheduled | `gc.<shard_id>` |
+| `lc` | `cls_rgw_lc_set_entry`, `cls_rgw_lc_rm_entry` (entry-only) | `1` | Bucket name (`<tenant>/<bucket>` when tenanted) |
+| `reshard` | `RGWReshard::process_entry` | New shard count | `<bucket> (<old>-><new> shards)` |
+| `objexp` | `RGWObjectExpirer::garbage_single_object` | `1` | `<bucket>/<object>` |
+| `quota` | `RGWOwnerStatsCache::sync_bucket` | `1` | Bucket name |
+| `usage` | `RGWRados::cls_obj_usage_log_add` | `1` | Usage log shard OID |
+| `notify` | `RGWPubSubEndpoint::create`, `cls_2pc_queue_remove_entries` (entry-only, `notif-worker`) | Entries drained | `<topic> -> <endpoint>` |
+
+Idle empty GC shard polls are suppressed so only non-empty or failing GC runs are emitted. In `-b` mode, console output prints `pid, tid, activity, items, ret, lat_us, target` (and matching CSV columns with `-o`). In `-B` mode, background events are prefixed with `[bg]` on stdout and written as `method=BG` rows in the 15-column CSV schema.
 
 ## Command-Line Options
 
@@ -57,6 +77,8 @@ sudo ./rgwtrace -a -l 50 -t 60 -o slow_rgw.csv
 |--------|-------------|
 | `-p, --pid <pid>` | Attach uprobes only to the specified `radosgw` process ID (mandatory for containerized tracing by PID) |
 | `-a, --all` | Trace all traceable `radosgw` processes on the host (native and containerized) |
+| `-b, --background` | Trace internal RGW background activities only (`gc`, `lc`, `reshard`, `objexp`, `quota`, `usage`, `notify`) |
+| `-B, --with-background` | Trace both foreground client requests and internal background activities |
 | `-l, --latency <ms>` | Only emit requests with total latency >= threshold in milliseconds (filtered in-kernel) |
 | `-t, --timeout <seconds>` | Run for the specified duration in seconds and exit |
 | `-o, --output [file]` | Also export captured events to CSV (default: `rgwtrace_events.csv`) |
