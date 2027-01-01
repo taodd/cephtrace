@@ -20,6 +20,13 @@ struct {
 } ops SEC(".maps");
 
 struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct rgw_bg_k);
+  __type(value, struct rgw_bg_v);
+  __uint(max_entries, 1024);
+} bg_ops SEC(".maps");
+
+struct {
   __uint(type, BPF_MAP_TYPE_RINGBUF);
   __uint(max_entries, 256 * 1024);
 } rb SEC(".maps");
@@ -40,8 +47,9 @@ struct {
 
 const volatile __u64 LATENCY_THRESHOLD_NS = 0;
 
-// Keep struct rgw_op_v off the 512-byte BPF stack.
+// Keep struct rgw_op_v and rgw_bg_v off the 512-byte BPF stack.
 static struct rgw_op_v zero_rgw_op_v = {};
+static struct rgw_bg_v zero_rgw_bg_v = {};
 
 static __always_inline void count_rb_drop(void) {
   __u32 zero = 0;
@@ -76,6 +84,40 @@ static __always_inline int read_hprobe_scalar_u64(struct pt_regs *ctx,
                                (void *)(v + vf->varloc.offset));
   *dst = v + vf->varloc.offset;
   return 0;
+}
+
+static __always_inline int read_hprobe_scalar_u32(struct pt_regs *ctx,
+                                                  int varid,
+                                                  __u32 *dst) {
+  struct VarField *vf = bpf_map_lookup_elem(&hprobes, &varid);
+  if (vf == NULL)
+    return -1;
+  __u64 v = fetch_register(ctx, vf->varloc.reg);
+  if (vf->varloc.stack)
+    return bpf_probe_read_user(dst, sizeof(*dst),
+                               (void *)(v + vf->varloc.offset));
+  *dst = (__u32)(v + vf->varloc.offset);
+  return 0;
+}
+
+static __always_inline void submit_bg_event(struct rgw_bg_k *key,
+                                            struct rgw_bg_v *vp) {
+  if (LATENCY_THRESHOLD_NS > 0 &&
+      (vp->finish_stamp <= vp->start_stamp ||
+       (vp->finish_stamp - vp->start_stamp) < LATENCY_THRESHOLD_NS)) {
+    bpf_map_delete_elem(&bg_ops, key);
+    return;
+  }
+
+  struct rgw_bg_v *e = bpf_ringbuf_reserve(&rb, sizeof(struct rgw_bg_v), 0);
+  if (e == NULL) {
+    count_rb_drop();
+    bpf_map_delete_elem(&bg_ops, key);
+    return;
+  }
+  *e = *vp;
+  bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
+  bpf_map_delete_elem(&bg_ops, key);
 }
 
 static __always_inline void capture_rtti_op_name(struct rgw_op_v *vp,
@@ -278,5 +320,62 @@ int uprobe_req_state_dtor(struct pt_regs *ctx) {
   *e = *vp;
   bpf_ringbuf_submit(e, BPF_RB_NO_WAKEUP);
   bpf_map_delete_elem(&ops, &key);
+  return 0;
+}
+
+SEC("uprobe")
+int uprobe_gc_process_enter(struct pt_regs *ctx) {
+  __u32 idx = 0;
+  if (read_hprobe_scalar_u32(ctx, 100, &idx) != 0)
+    return 0;
+
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL)
+    return 0;
+
+  vp->pid = key.pid;
+  vp->tid = key.tid;
+  vp->bg_type = RGW_BG_GC;
+  vp->shard_id = (__s32)idx;
+  vp->count = 0;
+  vp->start_stamp = bpf_ktime_get_boot_ns();
+  return 0;
+}
+
+SEC("uprobe")
+int uprobe_cls_refcount_put(struct pt_regs *ctx) {
+  (void)ctx;
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp != NULL && vp->bg_type == RGW_BG_GC)
+    vp->count++;
+  return 0;
+}
+
+SEC("uretprobe")
+int uretprobe_gc_process_exit(struct pt_regs *ctx) {
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL || vp->bg_type != RGW_BG_GC)
+    return 0;
+
+  vp->finish_stamp = bpf_ktime_get_boot_ns();
+  vp->ret = (__s32)PT_REGS_RC(ctx);
+  if (vp->count > 0 || vp->ret < 0) {
+    submit_bg_event(&key, vp);
+  } else {
+    bpf_map_delete_elem(&bg_ops, &key);
+  }
   return 0;
 }

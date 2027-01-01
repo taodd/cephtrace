@@ -185,4 +185,48 @@ inline RgwStageLatencies compute_rgw_stage_latencies(
           exec_ns / 1000,  resp_ns / 1000, total_ns / 1000};
 }
 
+inline const char *rgw_bg_activity_name(uint32_t bg_type) {
+  switch (bg_type) {
+    case RGW_BG_GC:
+      return "gc";
+    case RGW_BG_LC:
+      return "lc";
+    case RGW_BG_RESHARD:
+      return "reshard";
+    case RGW_BG_OBJEXP:
+      return "objexp";
+    case RGW_BG_QUOTA:
+      return "quota";
+    case RGW_BG_USAGE:
+      return "usage";
+    case RGW_BG_NOTIFY:
+      return "notify";
+    default:
+      return "unknown";
+  }
+}
+
+inline std::string rgw_bg_bounded_str(const char *buf, size_t max_len) {
+  size_t len = 0;
+  while (len < max_len && buf[len] != '\0') {
+    ++len;
+  }
+  return std::string(buf, len);
+}
+
+inline std::string format_rgw_bg_target(const struct rgw_bg_v &ev) {
+  std::string target = sanitize_rgw_str(
+      rgw_bg_bounded_str(ev.target, RGW_BG_TARGET_LEN));
+  std::string subtarget = sanitize_rgw_str(
+      rgw_bg_bounded_str(ev.subtarget, RGW_BUCKET_NAME_LEN));
+
+  switch (ev.bg_type) {
+    case RGW_BG_GC:
+      return (ev.shard_id >= 0) ? ("gc." + std::to_string(ev.shard_id)) : "gc";
+    default:
+      (void)subtarget;
+      return target.empty() ? "-" : target;
+  }
+}
+
 #endif // RGWTRACE_STAGES_H

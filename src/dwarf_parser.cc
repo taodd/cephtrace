@@ -1011,12 +1011,19 @@ static int handle_function(Dwarf_Die *die, void *data) {
     // LTO optimization will not generate the low_pc/high_pc/rangs for the abstract function
     return 0;
   }
+  auto arr = dp->probes[fullname];
+  for (int i = 0; i < (int)arr.size(); ++i) {
+    Dwarf_Die param_die;
+    if (!dp->find_param(die, arr[i][0], param_die)) {
+      return 0;
+    }
+  }
+
   auto &func2pc = dp->mod_func2pc[dp->cur_mod_name];
   func2pc[fullname] = pc;
 
   auto &func2vf = dp->mod_func2vf[dp->cur_mod_name];
   auto &vf = func2vf[fullname];
-  auto arr = dp->probes[fullname];
   vf.resize(arr.size());
 
   for (int i = 0; i < (int)arr.size(); ++i) {

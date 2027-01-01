@@ -38,9 +38,13 @@ using namespace std;
 
 static const unsigned RINGBUF_DRAIN_INTERVAL_MS = 10;
 
+static const int RGW_PROBE_FG = 1 << 0;
+static const int RGW_PROBE_BG = 1 << 1;
+
 static const std::vector<std::string> probe_units = {
     "rgw_common.cc", "rgw_auth.cc", "rgw_process.cc",
-    "rgw_putobj_processor.cc", "rgw_rest.cc", "rgw_log.cc"};
+    "rgw_putobj_processor.cc", "rgw_rest.cc", "rgw_log.cc",
+    "rgw_gc.cc", "cls_refcount_client.cc"};
 
 static const std::map<std::string, int> func_id = {
     {"req_state::req_state", 0},
@@ -50,7 +54,9 @@ static const std::map<std::string, int> func_id = {
     {"RadosWriter::drain", 40},
     {"end_header", 50},
     {"rgw_log_op", 60},
-    {"req_state::~req_state", 70}};
+    {"req_state::~req_state", 70},
+    {"RGWGC::process", 100},
+    {"cls_refcount_put", 105}};
 
 static const DwarfParser::probes_t rgw_probes = {
     {"req_state::req_state", {{"id"}}},
@@ -72,7 +78,9 @@ static const DwarfParser::probes_t rgw_probes = {
       {"this", "decoded_uri", "_M_string_length"},
       {"this", "decoded_uri", "_M_dataplus", "_M_p"},
       {"this", "info", "request_uri", "_M_string_length"},
-      {"this", "info", "request_uri", "_M_dataplus", "_M_p"}}}};
+      {"this", "info", "request_uri", "_M_dataplus", "_M_p"}}},
+    {"RGWGC::process", {{"index"}}},
+    {"cls_refcount_put", {}}};
 
 static int rb_drops_fd = -1;
 static uint64_t threshold_ms = 0;
@@ -92,6 +100,8 @@ static bool csv_enabled = false;
 static std::string csv_output_file = "rgwtrace_events.csv";
 static FILE *csv_fp = nullptr;
 static bool header_printed = false;
+static bool bg_header_printed = false;
+static int probe_mode = RGW_PROBE_FG;
 static std::set<int> process_ids;
 
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
@@ -154,11 +164,13 @@ static void print_console_header() {
   fflush(stdout);
 }
 
-static int handle_event(void *ctx, void *data, size_t size) {
-  (void)ctx;
-  if (size != sizeof(struct rgw_op_v)) return 0;
+static void print_bg_console_header() {
+  printf("%8s  %8s  %-10s  %10s  %6s  %10s  %s\n",
+         "pid", "tid", "activity", "items", "ret", "lat_us", "target");
+  fflush(stdout);
+}
 
-  const auto *ev = static_cast<const struct rgw_op_v *>(data);
+static int handle_fg_event(const struct rgw_op_v *ev) {
   if (ev->start_stamp == 0 || ev->finish_stamp < ev->start_stamp) return 0;
 
   int status = (ev->http_ret > 0) ? ev->http_ret : 200;
@@ -217,6 +229,66 @@ static int handle_event(void *ctx, void *data, size_t size) {
             static_cast<unsigned long long>(lat.total_us),
             csv_escape(bucket).c_str(),
             csv_escape(target).c_str());
+  }
+  return 0;
+}
+
+static int handle_bg_event(const struct rgw_bg_v *ev) {
+  if (ev->start_stamp == 0 || ev->finish_stamp < ev->start_stamp) return 0;
+
+  uint64_t lat_us = (ev->finish_stamp - ev->start_stamp) / 1000;
+  const char *activity = rgw_bg_activity_name(ev->bg_type);
+  std::string target = format_rgw_bg_target(*ev);
+
+  if (probe_mode == RGW_PROBE_BG) {
+    if (!bg_header_printed) {
+      print_bg_console_header();
+      bg_header_printed = true;
+    }
+    printf("%8u  %8u  %-10s  %10llu  %6d  %10llu  %s\n",
+           ev->pid, ev->tid, activity,
+           static_cast<unsigned long long>(ev->count),
+           ev->ret,
+           static_cast<unsigned long long>(lat_us),
+           target.c_str());
+    if (csv_fp != nullptr) {
+      fprintf(csv_fp, "%u,%u,%s,%llu,%d,%llu,%s\n",
+              ev->pid, ev->tid,
+              csv_escape(activity).c_str(),
+              static_cast<unsigned long long>(ev->count),
+              ev->ret,
+              static_cast<unsigned long long>(lat_us),
+              csv_escape(target).c_str());
+    }
+  } else {
+    printf("[bg] pid=%u tid=%u activity=%s items=%llu ret=%d lat_us=%llu target=%s\n",
+           ev->pid, ev->tid, activity,
+           static_cast<unsigned long long>(ev->count),
+           ev->ret,
+           static_cast<unsigned long long>(lat_us),
+           target.c_str());
+    if (csv_fp != nullptr) {
+      fprintf(csv_fp,
+              "%u,%u,BG,%s,%d,%llu,0,0,0,0,%llu,0,%llu,,%s\n",
+              ev->pid, ev->tid,
+              csv_escape(activity).c_str(),
+              ev->ret,
+              static_cast<unsigned long long>(ev->count),
+              static_cast<unsigned long long>(lat_us),
+              static_cast<unsigned long long>(lat_us),
+              csv_escape(target).c_str());
+    }
+  }
+  return 0;
+}
+
+static int handle_event(void *ctx, void *data, size_t size) {
+  (void)ctx;
+  if (size == sizeof(struct rgw_op_v)) {
+    return handle_fg_event(static_cast<const struct rgw_op_v *>(data));
+  }
+  if (size == sizeof(struct rgw_bg_v)) {
+    return handle_bg_event(static_cast<const struct rgw_bg_v *>(data));
   }
   return 0;
 }
@@ -337,10 +409,12 @@ static void print_discovered_rgws(const std::vector<RgwProcessInfo> &processes,
 
 static void print_usage(const char *prog) {
   cout << "Usage: " << prog
-       << " [-p <pid1,pid2,...>] [-a] [-l <ms>] [-t <s>] [-o [file]]"
+       << " [-p <pid1,pid2,...>] [-a] [-b|-B] [-l <ms>] [-t <s>] [-o [file]]"
        << " [-j <file>] [-i <file>] [--skip-version-check] [--list] [--list-embedded] [-V] [-h]\n"
        << "  -p, --pid <pid,...>       Trace specific radosgw PID(s) (comma-separated)\n"
        << "  -a, --all                 Trace ALL traceable radosgw processes on the host\n"
+       << "  -b, --background          Trace internal RGW background activities only\n"
+       << "  -B, --with-background     Trace both client requests and background activities\n"
        << "  -l, --latency <ms>        In-kernel latency threshold in milliseconds\n"
        << "  -t, --timeout <s>         Execution timeout in seconds\n"
        << "  -o, --output [file]       Write CSV events to file (default: rgwtrace_events.csv)\n"
@@ -357,6 +431,8 @@ static int parse_args(int argc, char **argv) {
   static struct option long_options[] = {
       {"pid", required_argument, 0, 'p'},
       {"all", no_argument, 0, 'a'},
+      {"background", no_argument, 0, 'b'},
+      {"with-background", no_argument, 0, 'B'},
       {"latency", required_argument, 0, 'l'},
       {"timeout", required_argument, 0, 't'},
       {"output", optional_argument, 0, 'o'},
@@ -371,7 +447,7 @@ static int parse_args(int argc, char **argv) {
 
   int option_index = 0;
   int opt;
-  while ((opt = getopt_long(argc, argv, ":p:al:t:o::j:i:Vh", long_options,
+  while ((opt = getopt_long(argc, argv, ":p:abBl:t:o::j:i:Vh", long_options,
                             &option_index)) != -1) {
     switch (opt) {
       case 0:
@@ -388,6 +464,12 @@ static int parse_args(int argc, char **argv) {
         exit(0);
       case 'a':
         trace_all = true;
+        break;
+      case 'b':
+        probe_mode = RGW_PROBE_BG;
+        break;
+      case 'B':
+        probe_mode = RGW_PROBE_FG | RGW_PROBE_BG;
         break;
       case 'l':
         try {
@@ -487,27 +569,35 @@ static void fill_map_hprobes(const std::string &mod_path,
 
 struct AttachSpec {
   const char *func;
+  int mode;
+  bool is_retprobe;
   bool required;
   struct bpf_program *(*get_prog)(struct rgwtrace_bpf *skel);
 };
 
 static const AttachSpec ATTACH_LIST[] = {
-    {"req_state::req_state", true,
+    {"req_state::req_state", RGW_PROBE_FG, false, true,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_req_state_ctor; }},
-    {"Strategy::apply", false,
+    {"Strategy::apply", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_auth_apply; }},
-    {"rgw_process_authenticated", false,
+    {"rgw_process_authenticated", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_process_authenticated; }},
-    {"rate_limit", false,
+    {"rate_limit", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_rate_limit; }},
-    {"RadosWriter::drain", false,
+    {"RadosWriter::drain", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_writer_drain; }},
-    {"end_header", false,
+    {"end_header", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_end_header; }},
-    {"rgw_log_op", false,
+    {"rgw_log_op", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_log_op; }},
-    {"req_state::~req_state", true,
+    {"req_state::~req_state", RGW_PROBE_FG, false, true,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_req_state_dtor; }},
+    {"RGWGC::process", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_gc_process_enter; }},
+    {"RGWGC::process", RGW_PROBE_BG, true, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_gc_process_exit; }},
+    {"cls_refcount_put", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_cls_refcount_put; }},
 };
 
 static int attach_probe_spec(
@@ -531,24 +621,27 @@ static int attach_probe_spec(
                                 ? path
                                 : "/proc/" + std::to_string(process_id) + "/root" + path;
   struct bpf_link *ulink = bpf_program__attach_uprobe(
-      spec.get_prog(skel), false, process_id, attach_path.c_str(), it_pc->second);
+      spec.get_prog(skel), spec.is_retprobe, process_id, attach_path.c_str(),
+      it_pc->second);
   if (!ulink) {
     int err = -errno;
+    const char *kind = spec.is_retprobe ? "uretprobe" : "uprobe";
     if (process_id == -1) {
-      cerr << "Warning: failed to attach uprobe to " << spec.func
+      cerr << "Warning: failed to attach " << kind << " to " << spec.func
            << ": " << strerror(-err) << endl;
     } else {
-      cerr << "Warning: failed to attach uprobe to " << spec.func
+      cerr << "Warning: failed to attach " << kind << " to " << spec.func
            << " for PID " << process_id << ": " << strerror(-err) << endl;
     }
     return err;
   }
 
   links.emplace_back(ulink, &bpf_link__destroy);
+  const char *kind = spec.is_retprobe ? "uretprobe" : "uprobe";
   if (process_id == -1) {
-    clog << "uprobe " << spec.func << " attached to all processes" << endl;
+    clog << kind << " " << spec.func << " attached to all processes" << endl;
   } else {
-    clog << "uprobe " << spec.func << " attached to PID " << process_id << endl;
+    clog << kind << " " << spec.func << " attached to PID " << process_id << endl;
   }
   return 0;
 }
@@ -794,6 +887,7 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
 
   std::vector<std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>> links;
   for (const auto &spec : ATTACH_LIST) {
+    if ((probe_mode & spec.mode) == 0) continue;
     bool ok = true;
     if (target.pids.empty()) {
       if (attach_probe_spec(skel.get(), dwarfparser, target.rgw_path, -1,
@@ -822,8 +916,12 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
            << ": " << strerror(errno) << endl;
       return 1;
     }
-    fprintf(csv_fp,
-            "pid,req,method,op,status,size,sched_us,auth_us,perm_us,data_us,exec_us,resp_us,total_us,bucket,target\n");
+    if (probe_mode == RGW_PROBE_BG) {
+      fprintf(csv_fp, "pid,tid,activity,items,ret,lat_us,target\n");
+    } else {
+      fprintf(csv_fp,
+              "pid,req,method,op,status,size,sched_us,auth_us,perm_us,data_us,exec_us,resp_us,total_us,bucket,target\n");
+    }
     fflush(csv_fp);
   }
 

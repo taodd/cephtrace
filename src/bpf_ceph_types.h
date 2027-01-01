@@ -141,6 +141,36 @@ struct rgw_op_v {
   char uri[RGW_URI_LEN];
 };
 
+#define RGW_BG_TARGET_LEN 128
+
+enum rgw_bg_type {
+  RGW_BG_GC = 1,
+  RGW_BG_LC = 2,
+  RGW_BG_RESHARD = 3,
+  RGW_BG_OBJEXP = 4,
+  RGW_BG_QUOTA = 5,
+  RGW_BG_USAGE = 6,
+  RGW_BG_NOTIFY = 7,
+};
+
+struct rgw_bg_k {
+  __u32 pid;
+  __u32 tid;
+};
+
+struct rgw_bg_v {
+  __u32 pid;
+  __u32 tid;
+  __u32 bg_type;
+  __s32 ret;
+  __u64 start_stamp;
+  __u64 finish_stamp;
+  __u64 count;
+  __s64 shard_id;
+  char target[RGW_BG_TARGET_LEN];
+  char subtarget[RGW_BUCKET_NAME_LEN];
+};
+
 // Truncation length for object names captured from client ops and replica
 // subops; covers RBD (rbd_data.<image>.<objno>) and most CephFS/RGW data
 // objects. Longer names are cut at 63 chars.

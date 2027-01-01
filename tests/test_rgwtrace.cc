@@ -298,12 +298,27 @@ void test_compute_rgw_stage_latencies() {
   }
 }
 
+void test_rgw_bg_gc() {
+  std::cout << "Running unit tests for rgw bg gc formatting..." << std::endl;
+  assert(std::string(rgw_bg_activity_name(RGW_BG_GC)) == "gc");
+  assert(std::string(rgw_bg_activity_name(999)) == "unknown");
+
+  rgw_bg_v ev = {};
+  ev.bg_type = RGW_BG_GC;
+  ev.shard_id = 7;
+  assert(format_rgw_bg_target(ev) == "gc.7");
+  ev.shard_id = -1;
+  assert(format_rgw_bg_target(ev) == "gc");
+  std::cout << "  [PASS] rgw bg gc formatting" << std::endl;
+}
+
 }  // namespace
 
 int main() {
   test_format_rgw_op_name();
   test_format_rgw_target();
   test_compute_rgw_stage_latencies();
+  test_rgw_bg_gc();
   std::cout << "ALL RGWTRACE UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }
