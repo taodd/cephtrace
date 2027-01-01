@@ -67,12 +67,17 @@ if [ ! -f "$PROJECT_ROOT/radostrace" ]; then
     err "Please build the project first with 'make radostrace'"
     exit 1
 fi
+if [ ! -f "$PROJECT_ROOT/rgwtrace" ]; then
+    err "rgwtrace binary not found at $PROJECT_ROOT/rgwtrace"
+    err "Please build the project first with 'make rgwtrace'"
+    exit 1
+fi
 
 info "=== Step 0: Verify --list-embedded lists compiled-in DWARF versions ==="
 # No cluster needed: --list-embedded just prints the DWARF versions baked into
-# the binary and exits 0.  Assert both tools succeed, print the table header,
-# and report at least one embedded version.
-for tool in osdtrace radostrace; do
+# the binary and exits 0.  Assert each tool succeeds, prints the table header,
+# and reports at least one embedded version.
+for tool in osdtrace radostrace rgwtrace; do
     if ! list_out=$("$PROJECT_ROOT/$tool" --list-embedded 2>&1); then
         err "$tool --list-embedded exited non-zero"
         echo "$list_out" >&2
