@@ -376,7 +376,10 @@ def main():
     n_osd = len(osdtrace)
     n_rados = len(radostrace)
     n_rgw = len(rgwtrace)
-    print(f"Loaded {n_osd} osdtrace + {n_rados} radostrace + {n_rgw} rgwtrace JSON files")
+    print(
+        f"Loaded {n_osd} osdtrace + {n_rados} radostrace"
+        f" + {n_rgw} rgwtrace JSON files"
+    )
 
     all_data = osdtrace + radostrace + rgwtrace
     limits = analyze_limits(all_data)

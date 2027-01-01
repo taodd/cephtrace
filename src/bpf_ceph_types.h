@@ -153,6 +153,27 @@ enum rgw_bg_type {
   RGW_BG_NOTIFY = 7,
 };
 
+enum rgw_hprobe_id {
+  RGW_HP_REQ_CTOR = 0,
+  RGW_HP_AUTH_APPLY = 10,
+  RGW_HP_PROC_AUTH = 20,
+  RGW_HP_RATE_LIMIT = 30,
+  RGW_HP_WRITER_DRAIN = 40,
+  RGW_HP_END_HEADER = 50,
+  RGW_HP_LOG_OP = 60,
+  RGW_HP_REQ_DTOR = 70,
+  RGW_HP_GC_ENTER = 100,
+  RGW_HP_CLS_REFCOUNT = 105,
+  RGW_HP_LC_SET = 110,
+  RGW_HP_LC_RM = 115,
+  RGW_HP_RESHARD = 120,
+  RGW_HP_OBJEXP = 130,
+  RGW_HP_QUOTA = 140,
+  RGW_HP_USAGE = 150,
+  RGW_HP_NOTIF_ENTER = 160,
+  RGW_HP_NOTIF_DONE = 165,
+};
+
 struct rgw_bg_k {
   __u32 pid;
   __u32 tid;

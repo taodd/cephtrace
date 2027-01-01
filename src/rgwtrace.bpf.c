@@ -5,7 +5,6 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <stdbool.h>
-#include <string.h>
 
 #include "bpf_ceph_types.h"
 #include "bpf_utils.h"
@@ -23,7 +22,7 @@ struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __type(key, struct rgw_bg_k);
   __type(value, struct rgw_bg_v);
-  __uint(max_entries, 1024);
+  __uint(max_entries, 8192);
 } bg_ops SEC(".maps");
 
 struct {
@@ -158,10 +157,54 @@ static __always_inline void read_hprobe_std_string(struct pt_regs *ctx,
   bpf_probe_read_user(dst, rlen & (max_pow2 - 1), (void *)ptr);
 }
 
+static __always_inline struct rgw_op_v *lookup_fg_op(struct pt_regs *ctx,
+                                                     int req_varid) {
+  struct rgw_op_k key = {};
+  if (read_hprobe_varfield(ctx, req_varid, &key.req_id, sizeof(key.req_id)) != 0)
+    return NULL;
+  key.pid = get_pid();
+  return bpf_map_lookup_elem(&ops, &key);
+}
+
+static __always_inline struct rgw_bg_v *begin_bg_op(__u32 bg_type,
+                                                    __u64 count,
+                                                    __s64 shard_id) {
+  struct rgw_bg_k key = {
+      .pid = get_pid(),
+      .tid = get_tid(),
+  };
+  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL)
+    return NULL;
+  vp->pid = key.pid;
+  vp->tid = key.tid;
+  vp->bg_type = bg_type;
+  vp->start_stamp = bpf_ktime_get_boot_ns();
+  vp->count = count;
+  vp->shard_id = shard_id;
+  return vp;
+}
+
+static __always_inline int finish_bg_retprobe(struct pt_regs *ctx,
+                                              __u32 expected_type) {
+  struct rgw_bg_k key = {
+      .pid = get_pid(),
+      .tid = get_tid(),
+  };
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL || vp->bg_type != expected_type)
+    return 0;
+  vp->finish_stamp = bpf_ktime_get_boot_ns();
+  vp->ret = (__s32)PT_REGS_RC(ctx);
+  submit_bg_event(&key, vp);
+  return 0;
+}
+
 SEC("uprobe")
 int uprobe_req_state_ctor(struct pt_regs *ctx) {
   __u64 id = 0;
-  if (read_hprobe_scalar_u64(ctx, 0, &id) != 0)
+  if (read_hprobe_scalar_u64(ctx, RGW_HP_REQ_CTOR, &id) != 0)
     return 0;
 
   struct rgw_op_k key = {};
@@ -181,12 +224,7 @@ int uprobe_req_state_ctor(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_auth_apply(struct pt_regs *ctx) {
-  struct rgw_op_k key = {};
-  if (read_hprobe_varfield(ctx, 10, &key.req_id, sizeof(key.req_id)) != 0)
-    return 0;
-  key.pid = get_pid();
-
-  struct rgw_op_v *vp = bpf_map_lookup_elem(&ops, &key);
+  struct rgw_op_v *vp = lookup_fg_op(ctx, RGW_HP_AUTH_APPLY);
   if (vp != NULL && vp->auth_stamp == 0)
     vp->auth_stamp = bpf_ktime_get_boot_ns();
   return 0;
@@ -194,31 +232,21 @@ int uprobe_auth_apply(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_process_authenticated(struct pt_regs *ctx) {
-  struct rgw_op_k key = {};
-  if (read_hprobe_varfield(ctx, 20, &key.req_id, sizeof(key.req_id)) != 0)
-    return 0;
-  key.pid = get_pid();
-
-  struct rgw_op_v *vp = bpf_map_lookup_elem(&ops, &key);
+  struct rgw_op_v *vp = lookup_fg_op(ctx, RGW_HP_PROC_AUTH);
   if (vp == NULL)
     return 0;
   if (vp->perm_stamp == 0)
     vp->perm_stamp = bpf_ktime_get_boot_ns();
 
   __u64 op_ptr = 0;
-  if (read_hprobe_varfield(ctx, 21, &op_ptr, sizeof(op_ptr)) == 0)
+  if (read_hprobe_varfield(ctx, RGW_HP_PROC_AUTH + 1, &op_ptr, sizeof(op_ptr)) == 0)
     capture_rtti_op_name(vp, op_ptr);
   return 0;
 }
 
 SEC("uprobe")
 int uprobe_rate_limit(struct pt_regs *ctx) {
-  struct rgw_op_k key = {};
-  if (read_hprobe_varfield(ctx, 30, &key.req_id, sizeof(key.req_id)) != 0)
-    return 0;
-  key.pid = get_pid();
-
-  struct rgw_op_v *vp = bpf_map_lookup_elem(&ops, &key);
+  struct rgw_op_v *vp = lookup_fg_op(ctx, RGW_HP_RATE_LIMIT);
   if (vp != NULL && vp->exec_stamp == 0)
     vp->exec_stamp = bpf_ktime_get_boot_ns();
   return 0;
@@ -226,12 +254,7 @@ int uprobe_rate_limit(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_writer_drain(struct pt_regs *ctx) {
-  struct rgw_op_k key = {};
-  if (read_hprobe_varfield(ctx, 40, &key.req_id, sizeof(key.req_id)) != 0)
-    return 0;
-  key.pid = get_pid();
-
-  struct rgw_op_v *vp = bpf_map_lookup_elem(&ops, &key);
+  struct rgw_op_v *vp = lookup_fg_op(ctx, RGW_HP_WRITER_DRAIN);
   if (vp != NULL && vp->commit_stamp == 0)
     vp->commit_stamp = bpf_ktime_get_boot_ns();
   return 0;
@@ -239,38 +262,28 @@ int uprobe_writer_drain(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_end_header(struct pt_regs *ctx) {
-  struct rgw_op_k key = {};
-  if (read_hprobe_varfield(ctx, 50, &key.req_id, sizeof(key.req_id)) != 0)
-    return 0;
-  key.pid = get_pid();
-
-  struct rgw_op_v *vp = bpf_map_lookup_elem(&ops, &key);
+  struct rgw_op_v *vp = lookup_fg_op(ctx, RGW_HP_END_HEADER);
   if (vp == NULL)
     return 0;
   if (vp->header_stamp == 0)
     vp->header_stamp = bpf_ktime_get_boot_ns();
 
   __u64 op_ptr = 0;
-  if (read_hprobe_scalar_u64(ctx, 51, &op_ptr) == 0)
+  if (read_hprobe_scalar_u64(ctx, RGW_HP_END_HEADER + 1, &op_ptr) == 0)
     capture_rtti_op_name(vp, op_ptr);
   return 0;
 }
 
 SEC("uprobe")
 int uprobe_log_op(struct pt_regs *ctx) {
-  struct rgw_op_k key = {};
-  if (read_hprobe_varfield(ctx, 60, &key.req_id, sizeof(key.req_id)) != 0)
-    return 0;
-  key.pid = get_pid();
-
-  struct rgw_op_v *vp = bpf_map_lookup_elem(&ops, &key);
+  struct rgw_op_v *vp = lookup_fg_op(ctx, RGW_HP_LOG_OP);
   if (vp == NULL)
     return 0;
   if (vp->log_stamp == 0)
     vp->log_stamp = bpf_ktime_get_boot_ns();
 
   __u64 op_ptr = 0;
-  if (read_hprobe_scalar_u64(ctx, 61, &op_ptr) == 0)
+  if (read_hprobe_scalar_u64(ctx, RGW_HP_LOG_OP + 1, &op_ptr) == 0)
     capture_rtti_op_name(vp, op_ptr);
   return 0;
 }
@@ -278,7 +291,8 @@ int uprobe_log_op(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_req_state_dtor(struct pt_regs *ctx) {
   struct rgw_op_k key = {};
-  if (read_hprobe_varfield(ctx, 70, &key.req_id, sizeof(key.req_id)) != 0)
+  if (read_hprobe_varfield(ctx, RGW_HP_REQ_DTOR, &key.req_id,
+                           sizeof(key.req_id)) != 0)
     return 0;
   key.pid = get_pid();
 
@@ -294,21 +308,28 @@ int uprobe_req_state_dtor(struct pt_regs *ctx) {
     return 0;
   }
 
-  read_hprobe_varfield(ctx, 71, &vp->http_ret, sizeof(vp->http_ret));
-  read_hprobe_varfield(ctx, 72, &vp->ret, sizeof(vp->ret));
-  read_hprobe_varfield(ctx, 73, &vp->obj_size, sizeof(vp->obj_size));
-  read_hprobe_varfield(ctx, 74, &vp->content_length, sizeof(vp->content_length));
+  read_hprobe_varfield(ctx, RGW_HP_REQ_DTOR + 1, &vp->http_ret,
+                       sizeof(vp->http_ret));
+  read_hprobe_varfield(ctx, RGW_HP_REQ_DTOR + 2, &vp->ret, sizeof(vp->ret));
+  read_hprobe_varfield(ctx, RGW_HP_REQ_DTOR + 3, &vp->obj_size,
+                       sizeof(vp->obj_size));
+  read_hprobe_varfield(ctx, RGW_HP_REQ_DTOR + 4, &vp->content_length,
+                       sizeof(vp->content_length));
 
   __u64 method_ptr = 0;
-  if (read_hprobe_varfield(ctx, 75, &method_ptr, sizeof(method_ptr)) == 0 &&
+  if (read_hprobe_varfield(ctx, RGW_HP_REQ_DTOR + 5, &method_ptr,
+                           sizeof(method_ptr)) == 0 &&
       method_ptr != 0) {
     bpf_probe_read_user_str(vp->method, sizeof(vp->method), (void *)method_ptr);
   }
 
-  read_hprobe_std_string(ctx, 76, 77, vp->bucket_name, RGW_BUCKET_NAME_LEN);
-  read_hprobe_std_string(ctx, 78, 79, vp->uri, RGW_URI_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_REQ_DTOR + 6, RGW_HP_REQ_DTOR + 7,
+                         vp->bucket_name, RGW_BUCKET_NAME_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_REQ_DTOR + 8, RGW_HP_REQ_DTOR + 9,
+                         vp->uri, RGW_URI_LEN);
   if (vp->uri[0] == '\0') {
-    read_hprobe_std_string(ctx, 80, 81, vp->uri, RGW_URI_LEN);
+    read_hprobe_std_string(ctx, RGW_HP_REQ_DTOR + 10, RGW_HP_REQ_DTOR + 11,
+                           vp->uri, RGW_URI_LEN);
   }
 
   struct rgw_op_v *e = bpf_ringbuf_reserve(&rb, sizeof(struct rgw_op_v), 0);
@@ -326,34 +347,16 @@ int uprobe_req_state_dtor(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_gc_process_enter(struct pt_regs *ctx) {
   __u32 idx = 0;
-  if (read_hprobe_scalar_u32(ctx, 100, &idx) != 0)
+  if (read_hprobe_scalar_u32(ctx, RGW_HP_GC_ENTER, &idx) != 0)
     return 0;
-
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
-  if (vp == NULL)
-    return 0;
-
-  vp->pid = key.pid;
-  vp->tid = key.tid;
-  vp->bg_type = RGW_BG_GC;
-  vp->shard_id = (__s32)idx;
-  vp->count = 0;
-  vp->start_stamp = bpf_ktime_get_boot_ns();
+  begin_bg_op(RGW_BG_GC, 0, (__s32)idx);
   return 0;
 }
 
 SEC("uprobe")
 int uprobe_cls_refcount_put(struct pt_regs *ctx) {
   (void)ctx;
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
+  struct rgw_bg_k key = {.pid = get_pid(), .tid = get_tid()};
   struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
   if (vp != NULL && vp->bg_type == RGW_BG_GC)
     vp->count++;
@@ -362,10 +365,7 @@ int uprobe_cls_refcount_put(struct pt_regs *ctx) {
 
 SEC("uretprobe")
 int uretprobe_gc_process_exit(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
+  struct rgw_bg_k key = {.pid = get_pid(), .tid = get_tid()};
   struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
   if (vp == NULL || vp->bg_type != RGW_BG_GC)
     return 0;
@@ -383,26 +383,17 @@ int uretprobe_gc_process_exit(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_lc_set_entry(struct pt_regs *ctx) {
   __u32 status = 0;
-  if (read_hprobe_varfield(ctx, 112, &status, sizeof(status)) != 0)
+  if (read_hprobe_varfield(ctx, RGW_HP_LC_SET + 2, &status, sizeof(status)) != 0)
     return 0;
 
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
   if (status == 1) {
-    bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
-    struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+    struct rgw_bg_v *vp = begin_bg_op(RGW_BG_LC, 1, -1);
     if (vp == NULL)
       return 0;
-    vp->pid = key.pid;
-    vp->tid = key.tid;
-    vp->bg_type = RGW_BG_LC;
-    vp->start_stamp = bpf_ktime_get_boot_ns();
-    vp->count = 1;
-    vp->shard_id = -1;
-    read_hprobe_std_string(ctx, 110, 111, vp->target, RGW_BG_TARGET_LEN);
+    read_hprobe_std_string(ctx, RGW_HP_LC_SET, RGW_HP_LC_SET + 1,
+                           vp->target, RGW_BG_TARGET_LEN);
   } else if (status == 2 || status == 3) {
+    struct rgw_bg_k key = {.pid = get_pid(), .tid = get_tid()};
     struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
     if (vp == NULL || vp->bg_type != RGW_BG_LC)
       return 0;
@@ -416,10 +407,7 @@ int uprobe_lc_set_entry(struct pt_regs *ctx) {
 SEC("uprobe")
 int uprobe_lc_rm_entry(struct pt_regs *ctx) {
   (void)ctx;
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
+  struct rgw_bg_k key = {.pid = get_pid(), .tid = get_tid()};
   struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
   if (vp == NULL || vp->bg_type != RGW_BG_LC)
     return 0;
@@ -431,25 +419,15 @@ int uprobe_lc_rm_entry(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int uprobe_reshard_enter(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  struct rgw_bg_v *vp = begin_bg_op(RGW_BG_RESHARD, 0, 0);
   if (vp == NULL)
     return 0;
-
-  vp->pid = key.pid;
-  vp->tid = key.tid;
-  vp->bg_type = RGW_BG_RESHARD;
-  vp->start_stamp = bpf_ktime_get_boot_ns();
-  read_hprobe_std_string(ctx, 120, 121, vp->target, RGW_BG_TARGET_LEN);
-
+  read_hprobe_std_string(ctx, RGW_HP_RESHARD, RGW_HP_RESHARD + 1,
+                         vp->target, RGW_BG_TARGET_LEN);
   __u32 old_s = 0;
   __u32 new_s = 0;
-  read_hprobe_varfield(ctx, 122, &old_s, sizeof(old_s));
-  read_hprobe_varfield(ctx, 123, &new_s, sizeof(new_s));
+  read_hprobe_varfield(ctx, RGW_HP_RESHARD + 2, &old_s, sizeof(old_s));
+  read_hprobe_varfield(ctx, RGW_HP_RESHARD + 3, &new_s, sizeof(new_s));
   vp->shard_id = old_s;
   vp->count = new_s;
   return 0;
@@ -457,130 +435,54 @@ int uprobe_reshard_enter(struct pt_regs *ctx) {
 
 SEC("uretprobe")
 int uretprobe_reshard_exit(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
-  if (vp == NULL || vp->bg_type != RGW_BG_RESHARD)
-    return 0;
-
-  vp->finish_stamp = bpf_ktime_get_boot_ns();
-  vp->ret = (__s32)PT_REGS_RC(ctx);
-  submit_bg_event(&key, vp);
-  return 0;
+  return finish_bg_retprobe(ctx, RGW_BG_RESHARD);
 }
 
 SEC("uprobe")
 int uprobe_objexp_enter(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  struct rgw_bg_v *vp = begin_bg_op(RGW_BG_OBJEXP, 1, -1);
   if (vp == NULL)
     return 0;
-
-  vp->pid = key.pid;
-  vp->tid = key.tid;
-  vp->bg_type = RGW_BG_OBJEXP;
-  vp->start_stamp = bpf_ktime_get_boot_ns();
-  vp->count = 1;
-  vp->shard_id = -1;
-  read_hprobe_std_string(ctx, 130, 131, vp->target, RGW_BG_TARGET_LEN);
-  read_hprobe_std_string(ctx, 132, 133, vp->subtarget, RGW_BUCKET_NAME_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_OBJEXP, RGW_HP_OBJEXP + 1,
+                         vp->target, RGW_BG_TARGET_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_OBJEXP + 2, RGW_HP_OBJEXP + 3,
+                         vp->subtarget, RGW_BUCKET_NAME_LEN);
   return 0;
 }
 
 SEC("uretprobe")
 int uretprobe_objexp_exit(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
-  if (vp == NULL || vp->bg_type != RGW_BG_OBJEXP)
-    return 0;
-
-  vp->finish_stamp = bpf_ktime_get_boot_ns();
-  vp->ret = (__s32)PT_REGS_RC(ctx);
-  submit_bg_event(&key, vp);
-  return 0;
+  return finish_bg_retprobe(ctx, RGW_BG_OBJEXP);
 }
 
 SEC("uprobe")
 int uprobe_quota_sync_enter(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  struct rgw_bg_v *vp = begin_bg_op(RGW_BG_QUOTA, 1, -1);
   if (vp == NULL)
     return 0;
-
-  vp->pid = key.pid;
-  vp->tid = key.tid;
-  vp->bg_type = RGW_BG_QUOTA;
-  vp->start_stamp = bpf_ktime_get_boot_ns();
-  vp->count = 1;
-  vp->shard_id = -1;
-  read_hprobe_std_string(ctx, 140, 141, vp->target, RGW_BG_TARGET_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_QUOTA, RGW_HP_QUOTA + 1,
+                         vp->target, RGW_BG_TARGET_LEN);
   return 0;
 }
 
 SEC("uretprobe")
 int uretprobe_quota_sync_exit(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
-  if (vp == NULL || vp->bg_type != RGW_BG_QUOTA)
-    return 0;
-
-  vp->finish_stamp = bpf_ktime_get_boot_ns();
-  vp->ret = (__s32)PT_REGS_RC(ctx);
-  submit_bg_event(&key, vp);
-  return 0;
+  return finish_bg_retprobe(ctx, RGW_BG_QUOTA);
 }
 
 SEC("uprobe")
 int uprobe_usage_flush_enter(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  struct rgw_bg_v *vp = begin_bg_op(RGW_BG_USAGE, 1, -1);
   if (vp == NULL)
     return 0;
-
-  vp->pid = key.pid;
-  vp->tid = key.tid;
-  vp->bg_type = RGW_BG_USAGE;
-  vp->start_stamp = bpf_ktime_get_boot_ns();
-  vp->count = 1;
-  vp->shard_id = -1;
-  read_hprobe_std_string(ctx, 150, 151, vp->target, RGW_BG_TARGET_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_USAGE, RGW_HP_USAGE + 1,
+                         vp->target, RGW_BG_TARGET_LEN);
   return 0;
 }
 
 SEC("uretprobe")
 int uretprobe_usage_flush_exit(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
-  if (vp == NULL || vp->bg_type != RGW_BG_USAGE)
-    return 0;
-
-  vp->finish_stamp = bpf_ktime_get_boot_ns();
-  vp->ret = (__s32)PT_REGS_RC(ctx);
-  submit_bg_event(&key, vp);
-  return 0;
+  return finish_bg_retprobe(ctx, RGW_BG_USAGE);
 }
 
 SEC("uprobe")
@@ -592,38 +494,25 @@ int uprobe_notif_batch_enter(struct pt_regs *ctx) {
     return 0;
   }
 
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
-  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
-  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  struct rgw_bg_v *vp = begin_bg_op(RGW_BG_NOTIFY, 0, -1);
   if (vp == NULL)
     return 0;
-
-  vp->pid = key.pid;
-  vp->tid = key.tid;
-  vp->bg_type = RGW_BG_NOTIFY;
-  vp->start_stamp = bpf_ktime_get_boot_ns();
-  vp->count = 0;
-  vp->shard_id = -1;
-  read_hprobe_std_string(ctx, 160, 161, vp->target, RGW_BG_TARGET_LEN);
-  read_hprobe_std_string(ctx, 162, 163, vp->subtarget, RGW_BUCKET_NAME_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_NOTIF_ENTER, RGW_HP_NOTIF_ENTER + 1,
+                         vp->target, RGW_BG_TARGET_LEN);
+  read_hprobe_std_string(ctx, RGW_HP_NOTIF_ENTER + 2, RGW_HP_NOTIF_ENTER + 3,
+                         vp->subtarget, RGW_BUCKET_NAME_LEN);
   return 0;
 }
 
 SEC("uprobe")
 int uprobe_notif_batch_done(struct pt_regs *ctx) {
-  struct rgw_bg_k key = {};
-  key.pid = get_pid();
-  key.tid = get_tid();
-
+  struct rgw_bg_k key = {.pid = get_pid(), .tid = get_tid()};
   struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
   if (vp == NULL || vp->bg_type != RGW_BG_NOTIFY)
     return 0;
 
   __u64 cnt = 0;
-  read_hprobe_scalar_u64(ctx, 165, &cnt);
+  read_hprobe_scalar_u64(ctx, RGW_HP_NOTIF_DONE, &cnt);
   vp->count = cnt;
   vp->finish_stamp = bpf_ktime_get_boot_ns();
   vp->ret = 0;

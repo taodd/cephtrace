@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cxxabi.h>
 #include <initializer_list>
 #include <string>
@@ -141,15 +142,12 @@ inline RgwStageLatencies compute_rgw_stage_latencies(
     sched_ns = advance(
         cur, first_after(cur, {ev.perm_stamp, ev.exec_stamp, ev.header_stamp,
                                ev.log_stamp, ev.finish_stamp}));
-    auth_ns = 0;
   }
 
   if (ev.perm_stamp != 0) {
     perm_ns = advance(
         cur, first_after(cur, {ev.exec_stamp, ev.header_stamp, ev.log_stamp,
                                ev.finish_stamp}));
-  } else {
-    perm_ns = 0;
   }
 
   if (ev.exec_stamp != 0) {
@@ -162,14 +160,11 @@ inline RgwStageLatencies compute_rgw_stage_latencies(
                ev.header_stamp != 0) {
       exec_ns = advance(cur, ev.header_stamp);
       data_ns = advance(cur, first_after(cur, {ev.log_stamp, ev.finish_stamp}));
-    } else if ((op_name == "PutObj" || op_name == "PostObj") &&
-               ev.commit_stamp == 0) {
+    } else if (op_name == "PutObj" || op_name == "PostObj") {
       data_ns = advance(
           cur,
           first_after(cur, {ev.header_stamp, ev.log_stamp, ev.finish_stamp}));
-      exec_ns = 0;
     } else {
-      data_ns = 0;
       exec_ns = advance(
           cur,
           first_after(cur, {ev.header_stamp, ev.log_stamp, ev.finish_stamp}));
@@ -206,19 +201,15 @@ inline const char *rgw_bg_activity_name(uint32_t bg_type) {
   }
 }
 
-inline std::string rgw_bg_bounded_str(const char *buf, size_t max_len) {
-  size_t len = 0;
-  while (len < max_len && buf[len] != '\0') {
-    ++len;
-  }
-  return std::string(buf, len);
+inline std::string bounded_rgw_str(const char *buf, size_t max_len) {
+  return std::string(buf, strnlen(buf, max_len));
 }
 
 inline std::string format_rgw_bg_target(const struct rgw_bg_v &ev) {
   std::string target = sanitize_rgw_str(
-      rgw_bg_bounded_str(ev.target, RGW_BG_TARGET_LEN));
+      bounded_rgw_str(ev.target, RGW_BG_TARGET_LEN));
   std::string subtarget = sanitize_rgw_str(
-      rgw_bg_bounded_str(ev.subtarget, RGW_BUCKET_NAME_LEN));
+      bounded_rgw_str(ev.subtarget, RGW_BUCKET_NAME_LEN));
 
   switch (ev.bg_type) {
     case RGW_BG_GC:

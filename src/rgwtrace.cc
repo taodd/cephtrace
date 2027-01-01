@@ -8,9 +8,11 @@
 #include <sys/resource.h>
 
 #include <algorithm>
+#include <climits>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -48,35 +50,24 @@ static const std::vector<std::string> probe_units = {
     "rgw_object_expirer_core.cc", "rgw_quota.cc", "rgw_rados.cc",
     "rgw_pubsub_push.cc", "cls_2pc_queue_client.cc"};
 
-static const std::map<std::string, int> func_id = {
-    {"req_state::req_state", 0},
-    {"Strategy::apply", 10},
-    {"rgw_process_authenticated", 20},
-    {"rate_limit", 30},
-    {"RadosWriter::drain", 40},
-    {"end_header", 50},
-    {"rgw_log_op", 60},
-    {"req_state::~req_state", 70},
-    {"RGWGC::process", 100},
-    {"cls_refcount_put", 105},
-    {"cls_rgw_lc_set_entry", 110},
-    {"cls_rgw_lc_rm_entry", 115},
-    {"RGWReshard::process_entry", 120},
-    {"RGWObjectExpirer::garbage_single_object", 130},
-    {"RGWOwnerStatsCache::sync_bucket", 140},
-    {"RGWRados::cls_obj_usage_log_add", 150},
-    {"RGWPubSubEndpoint::create", 160},
-    {"cls_2pc_queue_remove_entries", 165}};
+struct RgwProbeDef {
+  const char *func;
+  int base_id;
+  std::vector<std::vector<std::string>> fields;
+};
 
-static const DwarfParser::probes_t rgw_probes = {
-    {"req_state::req_state", {{"id"}}},
-    {"Strategy::apply", {{"s", "id"}}},
-    {"rgw_process_authenticated", {{"s", "id"}, {"req", "op"}}},
-    {"rate_limit", {{"s", "id"}}},
-    {"RadosWriter::drain", {{"this", "dpp", "cast:RGWOp", "s", "id"}}},
-    {"end_header", {{"s", "id"}, {"op"}}},
-    {"rgw_log_op", {{"s", "id"}, {"op"}}},
+static const std::vector<RgwProbeDef> RGW_PROBE_DEFS = {
+    {"req_state::req_state", RGW_HP_REQ_CTOR, {{"id"}}},
+    {"Strategy::apply", RGW_HP_AUTH_APPLY, {{"s", "id"}}},
+    {"rgw_process_authenticated", RGW_HP_PROC_AUTH, {{"s", "id"}, {"req", "op"}}},
+    {"rate_limit", RGW_HP_RATE_LIMIT, {{"s", "id"}}},
+    {"RadosWriter::drain",
+     RGW_HP_WRITER_DRAIN,
+     {{"this", "dpp", "cast:RGWOp", "s", "id"}}},
+    {"end_header", RGW_HP_END_HEADER, {{"s", "id"}, {"op"}}},
+    {"rgw_log_op", RGW_HP_LOG_OP, {{"s", "id"}, {"op"}}},
     {"req_state::~req_state",
+     RGW_HP_REQ_DTOR,
      {{"this", "id"},
       {"this", "err", "http_ret"},
       {"this", "err", "ret"},
@@ -89,37 +80,76 @@ static const DwarfParser::probes_t rgw_probes = {
       {"this", "decoded_uri", "_M_dataplus", "_M_p"},
       {"this", "info", "request_uri", "_M_string_length"},
       {"this", "info", "request_uri", "_M_dataplus", "_M_p"}}},
-    {"RGWGC::process", {{"index"}}},
-    {"cls_refcount_put", {}},
+    {"RGWGC::process", RGW_HP_GC_ENTER, {{"index"}}},
+    {"cls_refcount_put", RGW_HP_CLS_REFCOUNT, {}},
     {"cls_rgw_lc_set_entry",
+     RGW_HP_LC_SET,
      {{"entry", "bucket", "_M_string_length"},
       {"entry", "bucket", "_M_dataplus", "_M_p"},
       {"entry", "status"}}},
     {"cls_rgw_lc_rm_entry",
+     RGW_HP_LC_RM,
      {{"entry", "bucket", "_M_string_length"},
       {"entry", "bucket", "_M_dataplus", "_M_p"}}},
     {"RGWReshard::process_entry",
+     RGW_HP_RESHARD,
      {{"entry", "bucket_name", "_M_string_length"},
       {"entry", "bucket_name", "_M_dataplus", "_M_p"},
       {"entry", "old_num_shards"},
       {"entry", "new_num_shards"}}},
     {"RGWObjectExpirer::garbage_single_object",
+     RGW_HP_OBJEXP,
      {{"hint", "bucket_name", "_M_string_length"},
       {"hint", "bucket_name", "_M_dataplus", "_M_p"},
       {"hint", "obj_key", "name", "_M_string_length"},
       {"hint", "obj_key", "name", "_M_dataplus", "_M_p"}}},
     {"RGWOwnerStatsCache::sync_bucket",
+     RGW_HP_QUOTA,
      {{"b", "name", "_M_string_length"},
       {"b", "name", "_M_dataplus", "_M_p"}}},
     {"RGWRados::cls_obj_usage_log_add",
-     {{"oid", "_M_string_length"},
-      {"oid", "_M_dataplus", "_M_p"}}},
+     RGW_HP_USAGE,
+     {{"oid", "_M_string_length"}, {"oid", "_M_dataplus", "_M_p"}}},
     {"RGWPubSubEndpoint::create",
+     RGW_HP_NOTIF_ENTER,
      {{"topic", "_M_string_length"},
       {"topic", "_M_dataplus", "_M_p"},
       {"endpoint", "_M_string_length"},
       {"endpoint", "_M_dataplus", "_M_p"}}},
-    {"cls_2pc_queue_remove_entries", {{"entries_to_remove"}}}};
+    {"cls_2pc_queue_remove_entries", RGW_HP_NOTIF_DONE, {{"entries_to_remove"}}}};
+
+static DwarfParser::probes_t build_rgw_probes() {
+  DwarfParser::probes_t probes;
+  for (const auto &def : RGW_PROBE_DEFS) {
+    probes.emplace(def.func, def.fields);
+  }
+  return probes;
+}
+
+static int find_func_base_id(const std::string &funcname) {
+  for (const auto &def : RGW_PROBE_DEFS) {
+    if (funcname == def.func) return def.base_id;
+  }
+  return -1;
+}
+
+static std::string proc_root_path(int pid, const std::string &path) {
+  return "/proc/" + std::to_string(pid) + "/root" + path;
+}
+
+static bool parse_uint64(const std::string &s, uint64_t *out) {
+  if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0]))) {
+    return false;
+  }
+  errno = 0;
+  char *end = nullptr;
+  unsigned long long val = std::strtoull(s.c_str(), &end, 10);
+  if (errno != 0 || end == s.c_str() || *end != '\0') {
+    return false;
+  }
+  *out = static_cast<uint64_t>(val);
+  return true;
+}
 
 static int rb_drops_fd = -1;
 static uint64_t threshold_ms = 0;
@@ -192,10 +222,6 @@ static std::string csv_escape(const std::string &s) {
   return out;
 }
 
-static std::string bounded_str(const char *buf, size_t max_len) {
-  return std::string(buf, strnlen(buf, max_len));
-}
-
 static void print_console_header() {
   printf("%8s  %8s  %-6s  %-18s  %6s  %10s  %8s  %8s  %8s  %8s  %8s  %8s  %8s  %s\n",
          "pid", "req", "method", "op", "status", "size",
@@ -219,12 +245,14 @@ static int handle_fg_event(const struct rgw_op_v *ev) {
           : (ev->content_length > 0 ? static_cast<uint64_t>(ev->content_length)
                                     : 0);
 
-  std::string method = sanitize_rgw_str(bounded_str(ev->method, RGW_METHOD_LEN));
+  std::string method =
+      sanitize_rgw_str(bounded_rgw_str(ev->method, RGW_METHOD_LEN));
   if (method.empty()) method = "-";
-  std::string op_raw = bounded_str(ev->op_name, RGW_OP_NAME_LEN);
+  std::string op_raw = bounded_rgw_str(ev->op_name, RGW_OP_NAME_LEN);
   std::string op = sanitize_rgw_str(format_rgw_op_name(op_raw.c_str()));
-  std::string bucket = sanitize_rgw_str(bounded_str(ev->bucket_name, RGW_BUCKET_NAME_LEN));
-  std::string uri = bounded_str(ev->uri, RGW_URI_LEN);
+  std::string bucket =
+      sanitize_rgw_str(bounded_rgw_str(ev->bucket_name, RGW_BUCKET_NAME_LEN));
+  std::string uri = bounded_rgw_str(ev->uri, RGW_URI_LEN);
   std::string target = format_rgw_target(bucket, uri);
 
   RgwStageLatencies lat = compute_rgw_stage_latencies(*ev, op, status);
@@ -365,12 +393,12 @@ static std::vector<RgwProcessInfo> discover_radosgw_processes() {
   struct dirent *entry;
   while ((entry = readdir(proc_dir)) != nullptr) {
     if (entry->d_type == DT_DIR && isdigit(static_cast<unsigned char>(entry->d_name[0]))) {
-      int pid = 0;
-      try {
-        pid = std::stoi(entry->d_name);
-      } catch (...) {
+      uint64_t parsed_pid = 0;
+      if (!parse_uint64(entry->d_name, &parsed_pid) || parsed_pid == 0 ||
+          parsed_pid > static_cast<uint64_t>(INT_MAX)) {
         continue;
       }
+      int pid = static_cast<int>(parsed_pid);
 
       std::string exe_path = get_exe_path_for_pid(pid);
       if (exe_path.empty()) {
@@ -403,7 +431,7 @@ static std::vector<RgwProcessInfo> discover_radosgw_processes() {
 static void annotate_traceability(std::vector<RgwProcessInfo> &processes) {
   for (auto &proc : processes) {
     proc.version = "unknown";
-    std::string bridged_path = "/proc/" + std::to_string(proc.pid) + "/root" + proc.exe_path;
+    std::string bridged_path = proc_root_path(proc.pid, proc.exe_path);
     std::string build_id = get_elf_build_id(bridged_path);
     proc.build_id = build_id;
     if (build_id.empty()) {
@@ -511,22 +539,21 @@ static int parse_args(int argc, char **argv) {
         probe_mode = RGW_PROBE_FG | RGW_PROBE_BG;
         break;
       case 'l':
-        try {
-          threshold_ms = std::stoull(optarg);
-        } catch (...) {
+        if (!parse_uint64(optarg, &threshold_ms)) {
           cerr << "Invalid latency threshold: " << optarg << endl;
           return -1;
         }
         break;
-      case 't':
-        try {
-          timeout_sec = std::stoi(optarg);
-          if (timeout_sec <= 0) throw std::invalid_argument("non-positive timeout");
-        } catch (...) {
+      case 't': {
+        uint64_t val = 0;
+        if (!parse_uint64(optarg, &val) || val == 0 ||
+            val > static_cast<uint64_t>(INT_MAX)) {
           cerr << "Invalid timeout value. Must be a positive integer." << endl;
           return -1;
         }
+        timeout_sec = static_cast<int>(val);
         break;
+      }
       case 'o':
         csv_enabled = true;
         if (optarg != nullptr && optarg[0] != '\0') {
@@ -546,17 +573,26 @@ static int parse_args(int argc, char **argv) {
         json_input_file = optarg;
         break;
       case 'p': {
-        std::stringstream ss(optarg);
-        std::string token;
-        while (std::getline(ss, token, ',')) {
-          try {
-            int pid = std::stoi(token);
-            if (pid <= 0) throw std::invalid_argument("non-positive pid");
-            process_ids.insert(pid);
-          } catch (...) {
+        std::string arg(optarg);
+        if (arg.empty()) {
+          cerr << "Invalid PID value: " << arg << endl;
+          return -1;
+        }
+        size_t pos = 0;
+        while (true) {
+          size_t comma = arg.find(',', pos);
+          std::string token = (comma == std::string::npos)
+                                  ? arg.substr(pos)
+                                  : arg.substr(pos, comma - pos);
+          uint64_t val = 0;
+          if (!parse_uint64(token, &val) || val == 0 ||
+              val > static_cast<uint64_t>(INT_MAX)) {
             cerr << "Invalid PID value: " << token << endl;
             return -1;
           }
+          process_ids.insert(static_cast<int>(val));
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
         }
         break;
       }
@@ -572,6 +608,11 @@ static int parse_args(int argc, char **argv) {
         return -1;
     }
   }
+  if (optind < argc) {
+    cerr << "Unexpected argument: " << argv[optind] << endl;
+    print_usage(argv[0]);
+    return -1;
+  }
   return 0;
 }
 
@@ -583,9 +624,8 @@ static void fill_map_hprobes(const std::string &mod_path,
   if (it_mod == dwarfparser.mod_func2vf.end()) return;
 
   for (const auto &[funcname, vfs] : it_mod->second) {
-    auto it_id = func_id.find(funcname);
-    if (it_id == func_id.end()) continue;
-    int key_idx = it_id->second;
+    int key_idx = find_func_base_id(funcname);
+    if (key_idx < 0) continue;
     for (const auto &vf : vfs) {
       struct VarField_Kernel vfk = {};
       vfk.varloc = vf.varloc;
@@ -680,32 +720,24 @@ static int attach_probe_spec(
     return -1;
   }
 
-  std::string attach_path = (process_id == -1)
-                                ? path
-                                : "/proc/" + std::to_string(process_id) + "/root" + path;
+  std::string attach_path =
+      (process_id == -1) ? path : proc_root_path(process_id, path);
   struct bpf_link *ulink = bpf_program__attach_uprobe(
       spec.get_prog(skel), spec.is_retprobe, process_id, attach_path.c_str(),
       it_pc->second);
+  const char *kind = spec.is_retprobe ? "uretprobe" : "uprobe";
+  std::string scope = (process_id == -1)
+                          ? "all processes"
+                          : ("PID " + std::to_string(process_id));
   if (!ulink) {
     int err = -errno;
-    const char *kind = spec.is_retprobe ? "uretprobe" : "uprobe";
-    if (process_id == -1) {
-      cerr << "Warning: failed to attach " << kind << " to " << spec.func
-           << ": " << strerror(-err) << endl;
-    } else {
-      cerr << "Warning: failed to attach " << kind << " to " << spec.func
-           << " for PID " << process_id << ": " << strerror(-err) << endl;
-    }
+    cerr << "Warning: failed to attach " << kind << " to " << spec.func
+         << " for " << scope << ": " << strerror(-err) << endl;
     return err;
   }
 
   links.emplace_back(ulink, &bpf_link__destroy);
-  const char *kind = spec.is_retprobe ? "uretprobe" : "uprobe";
-  if (process_id == -1) {
-    clog << kind << " " << spec.func << " attached to all processes" << endl;
-  } else {
-    clog << kind << " " << spec.func << " attached to PID " << process_id << endl;
-  }
+  clog << kind << " " << spec.func << " attached to " << scope << endl;
   return 0;
 }
 
@@ -713,11 +745,6 @@ struct TraceTarget {
   std::set<int> pids;
   std::string rgw_path;
 };
-
-static int run_list_embedded() {
-  DwarfParser::list_embedded_versions("rgwtrace");
-  return 0;
-}
 
 static int run_list() {
   if (geteuid() != 0) {
@@ -877,8 +904,7 @@ static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) 
   } else {
     std::string buildid_path = target.rgw_path;
     if (!target.pids.empty()) {
-      buildid_path = "/proc/" + std::to_string(*target.pids.begin()) +
-                     "/root" + target.rgw_path;
+      buildid_path = proc_root_path(*target.pids.begin(), target.rgw_path);
     }
     std::string build_id = get_elf_build_id(buildid_path);
     if (!export_json && !build_id.empty() &&
@@ -900,8 +926,7 @@ static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) 
 static int do_export_json(DwarfParser &dwarfparser, const TraceTarget &target) {
   std::string pkg_path = target.rgw_path;
   if (access(pkg_path.c_str(), R_OK) != 0 && !target.pids.empty()) {
-    pkg_path = "/proc/" + std::to_string(*target.pids.begin()) +
-               "/root" + target.rgw_path;
+    pkg_path = proc_root_path(*target.pids.begin(), target.rgw_path);
   }
   std::string version = get_package_version(pkg_path);
   if (version != "unknown") {
@@ -937,6 +962,13 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     skel->rodata->LATENCY_THRESHOLD_NS = threshold_ms * 1000000ULL;
     clog << "Using in-kernel latency threshold: " << threshold_ms << " ms ("
          << skel->rodata->LATENCY_THRESHOLD_NS << " ns)" << endl;
+  }
+
+  uint32_t lru_entries = calc_osd_lru_map_entries(libbpf_num_possible_cpus());
+  if (bpf_map__set_max_entries(skel->maps.ops, lru_entries) != 0 ||
+      bpf_map__set_max_entries(skel->maps.bg_ops, lru_entries) != 0) {
+    cerr << "Failed to resize LRU maps to " << lru_entries << endl;
+    return 1;
   }
 
   int load_ret = rgwtrace_bpf__load(skel.get());
@@ -997,6 +1029,10 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     return 1;
   }
 
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
+
   if (timeout_sec > 0) {
     signal(SIGALRM, signal_handler);
     alarm(timeout_sec);
@@ -1034,18 +1070,18 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
 }
 
 int main(int argc, char **argv) {
-  signal(SIGINT, signal_handler);
-  signal(SIGTERM, signal_handler);
-
   if (parse_args(argc, argv) < 0) return 1;
 
-  if (list_embedded) return run_list_embedded();
+  if (list_embedded) {
+    DwarfParser::list_embedded_versions("rgwtrace");
+    return 0;
+  }
   if (list_only) return run_list();
 
   TraceTarget target;
   if (resolve_trace_targets(target) != 0) return 1;
 
-  DwarfParser dwarfparser(rgw_probes, probe_units);
+  DwarfParser dwarfparser(build_rgw_probes(), probe_units);
   if (load_dwarf_data(dwarfparser, target) != 0) return 1;
 
   if (export_json) return do_export_json(dwarfparser, target);
