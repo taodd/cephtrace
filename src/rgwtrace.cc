@@ -44,7 +44,8 @@ static const int RGW_PROBE_BG = 1 << 1;
 static const std::vector<std::string> probe_units = {
     "rgw_common.cc", "rgw_auth.cc", "rgw_process.cc",
     "rgw_putobj_processor.cc", "rgw_rest.cc", "rgw_log.cc",
-    "rgw_gc.cc", "cls_refcount_client.cc", "cls_rgw_client.cc", "rgw_reshard.cc"};
+    "rgw_gc.cc", "cls_refcount_client.cc", "cls_rgw_client.cc", "rgw_reshard.cc",
+    "rgw_object_expirer_core.cc"};
 
 static const std::map<std::string, int> func_id = {
     {"req_state::req_state", 0},
@@ -59,7 +60,8 @@ static const std::map<std::string, int> func_id = {
     {"cls_refcount_put", 105},
     {"cls_rgw_lc_set_entry", 110},
     {"cls_rgw_lc_rm_entry", 115},
-    {"RGWReshard::process_entry", 120}};
+    {"RGWReshard::process_entry", 120},
+    {"RGWObjectExpirer::garbage_single_object", 130}};
 
 static const DwarfParser::probes_t rgw_probes = {
     {"req_state::req_state", {{"id"}}},
@@ -95,7 +97,12 @@ static const DwarfParser::probes_t rgw_probes = {
      {{"entry", "bucket_name", "_M_string_length"},
       {"entry", "bucket_name", "_M_dataplus", "_M_p"},
       {"entry", "old_num_shards"},
-      {"entry", "new_num_shards"}}}};
+      {"entry", "new_num_shards"}}},
+    {"RGWObjectExpirer::garbage_single_object",
+     {{"hint", "bucket_name", "_M_string_length"},
+      {"hint", "bucket_name", "_M_dataplus", "_M_p"},
+      {"hint", "obj_key", "name", "_M_string_length"},
+      {"hint", "obj_key", "name", "_M_dataplus", "_M_p"}}}};
 
 static int rb_drops_fd = -1;
 static uint64_t threshold_ms = 0;
@@ -621,6 +628,10 @@ static const AttachSpec ATTACH_LIST[] = {
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_reshard_enter; }},
     {"RGWReshard::process_entry", RGW_PROBE_BG, true, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_reshard_exit; }},
+    {"RGWObjectExpirer::garbage_single_object", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_objexp_enter; }},
+    {"RGWObjectExpirer::garbage_single_object", RGW_PROBE_BG, true, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_objexp_exit; }},
 };
 
 static int attach_probe_spec(

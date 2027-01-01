@@ -345,6 +345,18 @@ void test_rgw_bg_reshard() {
   std::cout << "  [PASS] rgw bg reshard formatting" << std::endl;
 }
 
+void test_rgw_bg_objexp() {
+  std::cout << "Running unit tests for rgw bg objexp formatting..." << std::endl;
+  assert(std::string(rgw_bg_activity_name(RGW_BG_OBJEXP)) == "objexp");
+
+  rgw_bg_v ev = {};
+  ev.bg_type = RGW_BG_OBJEXP;
+  std::snprintf(ev.target, sizeof(ev.target), "exp-bkt");
+  std::snprintf(ev.subtarget, sizeof(ev.subtarget), "timed.txt");
+  assert(format_rgw_bg_target(ev) == "exp-bkt/timed.txt");
+  std::cout << "  [PASS] rgw bg objexp formatting" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -354,6 +366,7 @@ int main() {
   test_rgw_bg_gc();
   test_rgw_bg_lc();
   test_rgw_bg_reshard();
+  test_rgw_bg_objexp();
   std::cout << "ALL RGWTRACE UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }

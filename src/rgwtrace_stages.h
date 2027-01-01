@@ -248,6 +248,11 @@ inline std::string format_rgw_bg_target(const struct rgw_bg_v &ev) {
       }
       return target;
     }
+    case RGW_BG_OBJEXP:
+      if (!target.empty() && !subtarget.empty()) {
+        return target + "/" + subtarget;
+      }
+      return target.empty() ? (subtarget.empty() ? "-" : subtarget) : target;
     default:
       (void)subtarget;
       return target.empty() ? "-" : target;
