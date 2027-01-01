@@ -379,3 +379,52 @@ int uretprobe_gc_process_exit(struct pt_regs *ctx) {
   }
   return 0;
 }
+
+SEC("uprobe")
+int uprobe_lc_set_entry(struct pt_regs *ctx) {
+  __u32 status = 0;
+  if (read_hprobe_varfield(ctx, 112, &status, sizeof(status)) != 0)
+    return 0;
+
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  if (status == 1) {
+    bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
+    struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+    if (vp == NULL)
+      return 0;
+    vp->pid = key.pid;
+    vp->tid = key.tid;
+    vp->bg_type = RGW_BG_LC;
+    vp->start_stamp = bpf_ktime_get_boot_ns();
+    vp->count = 1;
+    vp->shard_id = -1;
+    read_hprobe_std_string(ctx, 110, 111, vp->target, RGW_BG_TARGET_LEN);
+  } else if (status == 2 || status == 3) {
+    struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+    if (vp == NULL || vp->bg_type != RGW_BG_LC)
+      return 0;
+    vp->finish_stamp = bpf_ktime_get_boot_ns();
+    vp->ret = (status == 3) ? 0 : -1;
+    submit_bg_event(&key, vp);
+  }
+  return 0;
+}
+
+SEC("uprobe")
+int uprobe_lc_rm_entry(struct pt_regs *ctx) {
+  (void)ctx;
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL || vp->bg_type != RGW_BG_LC)
+    return 0;
+  vp->finish_stamp = bpf_ktime_get_boot_ns();
+  vp->ret = -2;
+  submit_bg_event(&key, vp);
+  return 0;
+}

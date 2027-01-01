@@ -223,6 +223,21 @@ inline std::string format_rgw_bg_target(const struct rgw_bg_v &ev) {
   switch (ev.bg_type) {
     case RGW_BG_GC:
       return (ev.shard_id >= 0) ? ("gc." + std::to_string(ev.shard_id)) : "gc";
+    case RGW_BG_LC: {
+      size_t first = target.find(':');
+      if (first == std::string::npos) {
+        return target.empty() ? "-" : target;
+      }
+      size_t second = target.find(':', first + 1);
+      std::string tenant = target.substr(0, first);
+      std::string bucket = (second == std::string::npos)
+                               ? target.substr(first + 1)
+                               : target.substr(first + 1, second - first - 1);
+      if (bucket.empty()) {
+        return target;
+      }
+      return tenant.empty() ? bucket : (tenant + "/" + bucket);
+    }
     default:
       (void)subtarget;
       return target.empty() ? "-" : target;

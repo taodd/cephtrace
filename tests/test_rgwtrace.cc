@@ -312,6 +312,23 @@ void test_rgw_bg_gc() {
   std::cout << "  [PASS] rgw bg gc formatting" << std::endl;
 }
 
+void test_rgw_bg_lc() {
+  std::cout << "Running unit tests for rgw bg lc formatting..." << std::endl;
+  assert(std::string(rgw_bg_activity_name(RGW_BG_LC)) == "lc");
+
+  rgw_bg_v ev = {};
+  ev.bg_type = RGW_BG_LC;
+  std::snprintf(ev.target, sizeof(ev.target), ":my-bkt:marker123");
+  assert(format_rgw_bg_target(ev) == "my-bkt");
+
+  std::snprintf(ev.target, sizeof(ev.target), "ten:my-bkt:marker123");
+  assert(format_rgw_bg_target(ev) == "ten/my-bkt");
+
+  std::snprintf(ev.target, sizeof(ev.target), "plain-bucket");
+  assert(format_rgw_bg_target(ev) == "plain-bucket");
+  std::cout << "  [PASS] rgw bg lc formatting" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -319,6 +336,7 @@ int main() {
   test_format_rgw_target();
   test_compute_rgw_stage_latencies();
   test_rgw_bg_gc();
+  test_rgw_bg_lc();
   std::cout << "ALL RGWTRACE UNIT TESTS PASSED SUCCESSFULLY!" << std::endl;
   return 0;
 }

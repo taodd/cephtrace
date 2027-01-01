@@ -44,7 +44,7 @@ static const int RGW_PROBE_BG = 1 << 1;
 static const std::vector<std::string> probe_units = {
     "rgw_common.cc", "rgw_auth.cc", "rgw_process.cc",
     "rgw_putobj_processor.cc", "rgw_rest.cc", "rgw_log.cc",
-    "rgw_gc.cc", "cls_refcount_client.cc"};
+    "rgw_gc.cc", "cls_refcount_client.cc", "cls_rgw_client.cc"};
 
 static const std::map<std::string, int> func_id = {
     {"req_state::req_state", 0},
@@ -56,7 +56,9 @@ static const std::map<std::string, int> func_id = {
     {"rgw_log_op", 60},
     {"req_state::~req_state", 70},
     {"RGWGC::process", 100},
-    {"cls_refcount_put", 105}};
+    {"cls_refcount_put", 105},
+    {"cls_rgw_lc_set_entry", 110},
+    {"cls_rgw_lc_rm_entry", 115}};
 
 static const DwarfParser::probes_t rgw_probes = {
     {"req_state::req_state", {{"id"}}},
@@ -80,7 +82,14 @@ static const DwarfParser::probes_t rgw_probes = {
       {"this", "info", "request_uri", "_M_string_length"},
       {"this", "info", "request_uri", "_M_dataplus", "_M_p"}}},
     {"RGWGC::process", {{"index"}}},
-    {"cls_refcount_put", {}}};
+    {"cls_refcount_put", {}},
+    {"cls_rgw_lc_set_entry",
+     {{"entry", "bucket", "_M_string_length"},
+      {"entry", "bucket", "_M_dataplus", "_M_p"},
+      {"entry", "status"}}},
+    {"cls_rgw_lc_rm_entry",
+     {{"entry", "bucket", "_M_string_length"},
+      {"entry", "bucket", "_M_dataplus", "_M_p"}}}};
 
 static int rb_drops_fd = -1;
 static uint64_t threshold_ms = 0;
@@ -598,6 +607,10 @@ static const AttachSpec ATTACH_LIST[] = {
      [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_gc_process_exit; }},
     {"cls_refcount_put", RGW_PROBE_BG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_cls_refcount_put; }},
+    {"cls_rgw_lc_set_entry", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_lc_set_entry; }},
+    {"cls_rgw_lc_rm_entry", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_lc_rm_entry; }},
 };
 
 static int attach_probe_spec(
