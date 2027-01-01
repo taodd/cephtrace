@@ -90,6 +90,10 @@ inline std::string format_rgw_target(const std::string &bucket,
       if (!rest.empty()) {
         return sb + "/" + rest;
       }
+      return sb;
+    }
+    if (su.size() > 1 && su[0] == '/' && su != "/" + sb) {
+      return sb + su;
     }
     return sb;
   }
@@ -107,7 +111,8 @@ struct RgwStageLatencies {
 };
 
 inline RgwStageLatencies compute_rgw_stage_latencies(
-    const rgw_op_v &ev, const std::string &op_name, int http_status) {
+    const rgw_op_v &ev, const std::string &op_name, int http_status,
+    const std::string &method = "") {
   auto advance = [](uint64_t &cur, uint64_t next) -> uint64_t {
     if (next > cur) {
       uint64_t d = next - cur;
@@ -156,7 +161,7 @@ inline RgwStageLatencies compute_rgw_stage_latencies(
       exec_ns = advance(
           cur,
           first_after(cur, {ev.header_stamp, ev.log_stamp, ev.finish_stamp}));
-    } else if (op_name == "GetObj" && http_status < 300 &&
+    } else if (op_name == "GetObj" && method != "HEAD" && http_status < 300 &&
                ev.header_stamp != 0) {
       exec_ns = advance(cur, ev.header_stamp);
       data_ns = advance(cur, first_after(cur, {ev.log_stamp, ev.finish_stamp}));

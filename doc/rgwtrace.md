@@ -67,7 +67,7 @@ sudo ./rgwtrace -p <radosgw-pid> -B
 | `objexp` | `RGWObjectExpirer::garbage_single_object` | `1` | `<bucket>/<object>` |
 | `quota` | `RGWOwnerStatsCache::sync_bucket` | `1` | Bucket name |
 | `usage` | `RGWRados::cls_obj_usage_log_add` | `1` | Usage log shard OID |
-| `notify` | `RGWPubSubEndpoint::create`, `cls_2pc_queue_remove_entries` (entry-only, `notif-worker`) | Entries drained | `<topic> -> <endpoint>` |
+| `notify` | `RGWPubSubEndpoint::create`, `cls_2pc_queue_remove_entries` (entry-only, `notif-worker`) | Entries queued for removal (push batch measured up to queueing removal, not OSD removal completion) | `<topic> -> <endpoint>` |
 
 Idle empty GC shard polls are suppressed so only non-empty or failing GC runs are emitted. In `-b` mode, console output prints `pid, tid, activity, items, ret, lat_us, target` (and matching CSV columns with `-o`). In `-B` mode, background events are prefixed with `[bg]` on stdout and written as `method=BG` rows in the 15-column CSV schema.
 

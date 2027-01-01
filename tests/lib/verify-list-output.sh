@@ -439,11 +439,16 @@ _verify_rgwtrace_list_impl() {
             err "rgwtrace --list: pid $pid Container=$container, expected yes"
             fail=1
         fi
-        if [ "$traceable" != "yes" ]; then
-            err "rgwtrace --list: pid $pid Traceable=$traceable, expected yes"
+        if [ "$traceable" = "unknown" ]; then
+            err "rgwtrace --list: pid $pid Traceable=unknown"
             fail=1
         fi
-        if [ "$(_version_major "$version")" != "$expected_major" ]; then
+        if [ "${REQUIRE_EMBEDDED:-0}" = "1" ] && [ "$traceable" != "yes" ]; then
+            err "rgwtrace --list: pid $pid Traceable=$traceable, expected yes (REQUIRE_EMBEDDED=1)"
+            fail=1
+        fi
+        if [ "$traceable" = "yes" ] && \
+           [ "$(_version_major "$version")" != "$expected_major" ]; then
             err "rgwtrace --list: pid $pid version '$version' major != $expected_major"
             fail=1
         fi

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -255,7 +256,7 @@ static int handle_fg_event(const struct rgw_op_v *ev) {
   std::string uri = bounded_rgw_str(ev->uri, RGW_URI_LEN);
   std::string target = format_rgw_target(bucket, uri);
 
-  RgwStageLatencies lat = compute_rgw_stage_latencies(*ev, op, status);
+  RgwStageLatencies lat = compute_rgw_stage_latencies(*ev, op, status, method);
 
   if (!header_printed) {
     print_console_header();
@@ -1023,13 +1024,44 @@ static int load_dwarf_data(DwarfParser &dwarfparser, const TraceTarget &target) 
 }
 
 static int do_export_json(DwarfParser &dwarfparser, const TraceTarget &target) {
+  std::string mod_name = get_basename(target.rgw_path);
+  auto it_mod = dwarfparser.mod_func2pc.find(mod_name);
+  bool has_probe = false;
+  if (it_mod != dwarfparser.mod_func2pc.end()) {
+    for (const auto &[func, pc] : it_mod->second) {
+      if (pc != 0) {
+        has_probe = true;
+        break;
+      }
+    }
+  }
+  if (!has_probe) {
+    cerr << "Error: no probe symbols resolved from " << target.rgw_path
+         << " (missing debuginfo?)" << endl;
+    return 1;
+  }
+
   std::string version = get_target_package_version(target);
   if (version != "unknown") {
     clog << "Detected package version: " << version << endl;
   } else {
     clog << "Could not determine package version for radosgw, using 'unknown'" << endl;
   }
+
+  {
+    std::ofstream probe(json_output_file, std::ios::out | std::ios::trunc);
+    if (!probe.is_open()) {
+      cerr << "Error: cannot open output file " << json_output_file
+           << " for writing" << endl;
+      return 1;
+    }
+  }
   dwarfparser.export_to_json(json_output_file, version);
+  struct stat st {};
+  if (stat(json_output_file.c_str(), &st) != 0 || st.st_size == 0) {
+    cerr << "Error: failed to write DWARF data to " << json_output_file << endl;
+    return 1;
+  }
   clog << "Dwarf parsing data exported to " << json_output_file << endl;
   return 0;
 }

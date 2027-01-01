@@ -54,6 +54,8 @@ void test_format_rgw_target() {
   assert(format_rgw_target("bkt", "/swift/v1/AUTH_abc/bkt/obj") == "bkt/obj");
   assert(format_rgw_target("bkt", "/bkt") == "bkt");
   assert(format_rgw_target("bkt", "/bkt/") == "bkt");
+  assert(format_rgw_target("bkt", "/path/to/obj") == "bkt/path/to/obj");
+  assert(format_rgw_target("bkt", "/") == "bkt");
   assert(format_rgw_target("", "/") == "/");
   assert(format_rgw_target("", "") == "-");
 
@@ -213,6 +215,13 @@ void test_compute_rgw_stage_latencies() {
     assert(s.resp_us == 20);
     assert(s.total_us == 85);
     assert(sum_stages(s) == s.total_us);
+
+    auto sh = compute_rgw_stage_latencies(ev, "GetObj", 200, "HEAD");
+    assert(sh.data_us == 0);
+    assert(sh.exec_us == 40);
+    assert(sh.resp_us == 20);
+    assert(sh.total_us == 85);
+    assert(sum_stages(sh) == sh.total_us);
     std::cout << "  [PASS] Test 6: StatObj / HEAD 200" << std::endl;
   }
 
