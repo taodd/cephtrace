@@ -508,3 +508,40 @@ int uretprobe_objexp_exit(struct pt_regs *ctx) {
   submit_bg_event(&key, vp);
   return 0;
 }
+
+SEC("uprobe")
+int uprobe_quota_sync_enter(struct pt_regs *ctx) {
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  bpf_map_update_elem(&bg_ops, &key, &zero_rgw_bg_v, 0);
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL)
+    return 0;
+
+  vp->pid = key.pid;
+  vp->tid = key.tid;
+  vp->bg_type = RGW_BG_QUOTA;
+  vp->start_stamp = bpf_ktime_get_boot_ns();
+  vp->count = 1;
+  vp->shard_id = -1;
+  read_hprobe_std_string(ctx, 140, 141, vp->target, RGW_BG_TARGET_LEN);
+  return 0;
+}
+
+SEC("uretprobe")
+int uretprobe_quota_sync_exit(struct pt_regs *ctx) {
+  struct rgw_bg_k key = {};
+  key.pid = get_pid();
+  key.tid = get_tid();
+
+  struct rgw_bg_v *vp = bpf_map_lookup_elem(&bg_ops, &key);
+  if (vp == NULL || vp->bg_type != RGW_BG_QUOTA)
+    return 0;
+
+  vp->finish_stamp = bpf_ktime_get_boot_ns();
+  vp->ret = (__s32)PT_REGS_RC(ctx);
+  submit_bg_event(&key, vp);
+  return 0;
+}
