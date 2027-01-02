@@ -59,17 +59,19 @@ sudo ./rgwtrace -p <radosgw-pid> -B
 
 ## Background Activities (`-b` / `-B`)
 
-| Activity | Probe(s) | Reported `items` | Reported `target` |
-|----------|----------|------------------|-------------------|
-| `gc` | `RGWGC::process(int index, ...)`, `cls_refcount_put` | Refcount removals scheduled | `gc.<shard_id>` |
-| `lc` | `cls_rgw_lc_set_entry`, `cls_rgw_lc_rm_entry` (entry-only) | `1` | Bucket name (`<tenant>/<bucket>` when tenanted) |
-| `reshard` | `RGWReshard::process_entry` | New shard count | `<bucket> (<old>-><new> shards)` |
-| `objexp` | `RGWObjectExpirer::garbage_single_object` | `1` | `<bucket>/<object>` |
-| `quota` | `RGWOwnerStatsCache::sync_bucket` | `1` | Bucket name |
-| `usage` | `RGWRados::cls_obj_usage_log_add` | `1` | Usage log shard OID |
-| `notify` | `RGWPubSubEndpoint::create`, `cls_2pc_queue_remove_entries` (entry-only, `notif-worker`) | Entries queued for removal (push batch measured up to queueing removal, not OSD removal completion) | `<topic> -> <endpoint>` |
+Background activity lines are headerless and self-describing (`HH:MM:SS.mmm [bg:<activity>] key=value ...`) so each subsystem reports the metrics that matter most for it rather than fitting into a fixed column schema.
 
-Idle empty GC shard polls are suppressed so only non-empty or failing GC runs are emitted. In `-b` mode, console output prints `pid, tid, activity, items, ret, lat_us, target` (and matching CSV columns with `-o`). In `-B` mode, background events are prefixed with `[bg]` on stdout and written as `method=BG` rows in the 15-column CSV schema.
+| Activity | Probe(s) | Key Metrics Reported |
+|----------|----------|----------------------|
+| `reshard` | `RGWRados::check_bucket_shards`, `RGWRados::add_bucket_to_reshard`, `RGWReshard::process_entry`, `RGWBucketReshard::do_reshard`, `RGWBucketReshard::reshard_process`, `cls_rgw_bi_list`, `RGWRados::block_while_resharding`, `end_header` | Queue triggers (`shards=cur->planned`, `est_objs`, `est_keys_per_shard`), active reshard start/phase transitions (`logrecord(non-blocking)` -> `blocking` -> `commit`), live per-second progress (`state=progressing` vs `state=STALLED(no_progress=Xs)`, `shards_done=k/N`, `copied`, `rate`), per-shard key counts (`keys_per_shard=min/avg/max`), client ops blocked (`op`, `shard`, `obj`, `blocked_now`, `wait_ms`, `retries`), and completion breakdown (`total_ms`, `logrecord_ms`, `blocking_ms`, `commit_ms`, `total_keys`, `blocked_ops`, `max_wait_ms`). Supports attaching mid-reshard. |
+| `gc` | `RGWGC::process(int index, ...)`, `cls_refcount_put` | `shard=gc.<id>`, `refcount_puts`, `ret`, `lat_us` (idle empty GC shard polls are suppressed) |
+| `lc` | `cls_rgw_lc_set_entry`, `cls_rgw_lc_rm_entry` (entry-only) | `bucket` (`<tenant>/<bucket>` when tenanted), `ret`, `lat_us` |
+| `objexp` | `RGWObjectExpirer::garbage_single_object` | `target=<bucket>/<object>`, `ret`, `lat_us` |
+| `quota` | `RGWOwnerStatsCache::sync_bucket` | `bucket`, `ret`, `lat_us` |
+| `usage` | `RGWRados::cls_obj_usage_log_add` | `shard=<usage_log_oid>`, `ret`, `lat_us` |
+| `notify` | `RGWPubSubEndpoint::create`, `cls_2pc_queue_remove_entries` (entry-only, `notif-worker`) | `entries` (push batch measured up to queueing removal, not OSD removal completion), `ret`, `lat_us`, `target=<topic> -> <endpoint>` |
+
+When `-o` is enabled, `-b` mode writes CSV rows with columns `pid,tid,activity,event,ret,lat_us,detail`; `-B` mode writes background events as `method=BG` rows in the 15-column CSV schema.
 
 ## Command-Line Options
 
@@ -92,12 +94,20 @@ Idle empty GC shard polls are suppressed so only non-empty or failing GC runs ar
 
 ## Sample Output
 
+Foreground requests are printed in a headerless, self-describing `osdtrace`-style format. Each RGW op line includes any stalls detected during its lifecycle (`stalls [...]`, such as bucket reshard blocking, slow `.dir.*` bucket-index ops as `bucket_index_slow`, slow or resent RADOS ops, rate limiting, auth/scheduler stalls, or slow client I/O) and is followed by indented `rados` lines listing every librados OSD op issued by that request (reusing `radostrace`'s `Objecter::_send_op`/`_finish_op` tracing and embedded DWARF data). In-flight requests or async RADOS ops stuck for 5+ seconds emit periodic live `rgw_stuck` / `rados_async_stuck` alerts, slow late async completions (e.g. Phase-3 `bucket_complete_op`) emit `rados_async` lines, and when slow `.dir.*` index ops occur an exit `hot_index` summary highlights hot or unsharded bucket-index shards:
+
 ```
-     pid       req  method  op                  status        size     sched      auth      perm      data      exec      resp     total  target
-   24812  10485761  PUT     PutObj                 200     1048576        42       318       195      8420      1640       112     10727  mybucket/data/part-0001
-   24812  10485762  GET     GetObj                 200     1048576        38       294       181      3150      1420        98      5181  mybucket/data/part-0001
-   24812  10485763  HEAD    StatObj                200           0        31       276       164         0       812        74      1357  mybucket/data/part-0001
-   24812  10485764  GET     GetObj                 404           0        35       289       170         0       645        69      1208  mybucket/missing-key
+15:42:10.123 rgw pid 24812 req 10485761 PUT PutObj status 200 size 4096 target mybucket/part-0001 sched 42 auth 218 perm 135 data 1820 exec 640 resp 85 total 2940 rados_ops 3 rados_us 2140
+  rados sent 15:42:10.120 tid 4812 pg 6.1a osd 1 acting [1,0,2] W size 4096 lat 1120 object 2a1b3c.4184.1_part-0001 ops [create writefull setxattr ...+1][0, 4096]
+  rados sent 15:42:10.121 tid 4813 pg 5.3f osd 2 acting [2,1,0] W size 0 lat 480 object .dir.2a1b3c.4184.1.0 ops [call(rgw.bucket_prepare_op)]
+  rados sent 15:42:10.122 tid 4814 pg 5.3f osd 2 acting [2,1,0] W size 0 lat 540 object .dir.2a1b3c.4184.1.0 ops [call(rgw.bucket_complete_op)]
+15:42:15.489 rgw pid 24812 req 10485762 PUT PutObj status 200 size 4096 target bigbucket/obj-99 sched 38 auth 195 perm 120 data 5018200 exec 890 resp 95 total 5019538 stalls [reshard_block:5014ms@15:42:10.474(shard=12,waits=1)] rados_ops 6 rados_us 4120
+  rados sent 15:42:10.472 tid 4901 pg 6.2b osd 0 acting [0,2,1] W size 4096 lat 1050 object 2a1b3c.4184.2_obj-99 ops [create writefull setxattr ...+1][0, 4096]
+  rados sent 15:42:10.473 tid 4902 pg 5.0c osd 1 acting [1,0,2] W size 0 lat 610 object .dir.2a1b3c.4184.2.12 ops [call(rgw.bucket_prepare_op)]
+  rados sent 15:42:10.474 tid 4903 pg 5.0c osd 1 acting [1,0,2] R size 0 lat 420 object .dir.2a1b3c.4184.2.12 ops [call(rgw.get_bucket_resharding)]
+  rados sent 15:42:15.482 tid 4904 pg 5.0c osd 1 acting [1,0,2] R size 0 lat 390 object .dir.2a1b3c.4184.2.12 ops [call(rgw.get_bucket_resharding)]
+  rados sent 15:42:15.484 tid 4905 pg 5.1d osd 2 acting [2,0,1] W size 0 lat 810 object .dir.2a1b3c.4184.2.241 ops [call(rgw.bucket_prepare_op)]
+  rados sent 15:42:15.486 tid 4906 pg 5.1d osd 2 acting [2,0,1] W size 0 lat 840 object .dir.2a1b3c.4184.2.241 ops [call(rgw.bucket_complete_op)]
 ```
 
 When `-o` is enabled, events are written with the CSV header:

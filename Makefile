@@ -88,7 +88,7 @@ $(TEST_BIN): tests/test_osd_cmdline_parser.cc $(OSDTRACE_SRC)/utils.h | $(OUTPUT
 	$(call msg,CXX,$@)
 	$(Q)$(CXX) $(CXXFLAGS) -I$(OSDTRACE_SRC) -o $@ $<
 
-$(TEST_RGW_BIN): tests/test_rgwtrace.cc $(OSDTRACE_SRC)/rgwtrace_stages.h $(OSDTRACE_SRC)/bpf_ceph_types.h | $(OUTPUT)
+$(TEST_RGW_BIN): tests/test_rgwtrace.cc $(OSDTRACE_SRC)/rgwtrace_stages.h $(OSDTRACE_SRC)/rgwtrace_reshard.h $(OSDTRACE_SRC)/radostrace_common.h $(OSDTRACE_SRC)/bpf_ceph_types.h | $(OUTPUT)
 	$(call msg,CXX,$@)
 	$(Q)$(CXX) $(CXXFLAGS) -I$(OSDTRACE_SRC) -o $@ $<
 
@@ -251,7 +251,7 @@ $(OUTPUT)/kfstrace.bpf.o: $(OSDTRACE_SRC)/kfstrace.bpf.c $(OSDTRACE_SRC)/ceph_bt
 	$(Q)$(CLANG) -g -O2 -target bpf $(CXXFLAGS) -c $< -o $(patsubst %.bpf.o,%.tmp.bpf.o,$@)
 	$(Q)$(BPFTOOL) gen object $@ $(patsubst %.bpf.o,%.tmp.bpf.o,$@)
 
-$(OUTPUT)/%.bpf.o: $(OSDTRACE_SRC)/%.bpf.c $(LIBBPF_OBJ) | $(OUTPUT) $(BPFTOOL)
+$(OUTPUT)/%.bpf.o: $(OSDTRACE_SRC)/%.bpf.c $(OSDTRACE_SRC)/bpf_ceph_types.h $(OSDTRACE_SRC)/bpf_utils.h $(OSDTRACE_SRC)/radostrace_bpf_common.h $(LIBBPF_OBJ) | $(OUTPUT) $(BPFTOOL)
 	$(call msg,BPF,$@)
 	$(Q)$(CLANG) -g -O2 -target bpf $(CXXFLAGS) -c $< -o $(patsubst %.bpf.o,%.tmp.bpf.o,$@)
 	$(Q)$(BPFTOOL) gen object $@ $(patsubst %.bpf.o,%.tmp.bpf.o,$@)

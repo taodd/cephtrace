@@ -3,9 +3,12 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <gelf.h>
 #include <getopt.h>
+#include <libelf.h>
 #include <stdio.h>
 #include <sys/resource.h>
+#include <time.h>
 
 #include <algorithm>
 #include <climits>
@@ -33,9 +36,19 @@ extern "C" {
 
 #include "bpf_ceph_types.h"
 #include "dwarf_parser.h"
+#include "radostrace_common.h"
+#include "rgwtrace_reshard.h"
 #include "rgwtrace_stages.h"
 #include "utils.h"
 #include "version_utils.h"
+
+static_assert(sizeof(struct rgw_op_v) != sizeof(struct rgw_bg_v) &&
+                  sizeof(struct rgw_reshard_v) != sizeof(struct rgw_op_v) &&
+                  sizeof(struct rgw_reshard_v) != sizeof(struct rgw_bg_v) &&
+                  sizeof(struct rgw_rados_op_v) != sizeof(struct rgw_op_v) &&
+                  sizeof(struct rgw_rados_op_v) != sizeof(struct rgw_bg_v) &&
+                  sizeof(struct rgw_rados_op_v) != sizeof(struct rgw_reshard_v),
+              "rgwtrace ringbuf event structs must have distinct sizes");
 
 using namespace std;
 
@@ -65,7 +78,7 @@ static const std::vector<RgwProbeDef> RGW_PROBE_DEFS = {
     {"RadosWriter::drain",
      RGW_HP_WRITER_DRAIN,
      {{"this", "dpp", "cast:RGWOp", "s", "id"}}},
-    {"end_header", RGW_HP_END_HEADER, {{"s", "id"}, {"op"}}},
+    {"end_header", RGW_HP_END_HEADER, {{"s", "id"}, {"op"}, {"s"}}},
     {"rgw_log_op", RGW_HP_LOG_OP, {{"s", "id"}, {"op"}}},
     {"req_state::~req_state",
      RGW_HP_REQ_DTOR,
@@ -80,7 +93,8 @@ static const std::vector<RgwProbeDef> RGW_PROBE_DEFS = {
       {"this", "decoded_uri", "_M_string_length"},
       {"this", "decoded_uri", "_M_dataplus", "_M_p"},
       {"this", "info", "request_uri", "_M_string_length"},
-      {"this", "info", "request_uri", "_M_dataplus", "_M_p"}}},
+      {"this", "info", "request_uri", "_M_dataplus", "_M_p"},
+      {"this"}}},
     {"RGWGC::process", RGW_HP_GC_ENTER, {{"index"}}},
     {"cls_refcount_put", RGW_HP_CLS_REFCOUNT, {}},
     {"cls_rgw_lc_set_entry",
@@ -98,6 +112,40 @@ static const std::vector<RgwProbeDef> RGW_PROBE_DEFS = {
       {"entry", "bucket_name", "_M_dataplus", "_M_p"},
       {"entry", "old_num_shards"},
       {"entry", "new_num_shards"}}},
+    {"RGWRados::check_bucket_shards",
+     RGW_HP_RESHARD_CHECK,
+     {{"bucket_info", "bucket", "name", "_M_string_length"},
+      {"bucket_info", "bucket", "name", "_M_dataplus", "_M_p"},
+      {"num_objs"}}},
+    {"RGWRados::add_bucket_to_reshard",
+     RGW_HP_RESHARD_ADD,
+     {{"bucket_info", "bucket", "name", "_M_string_length"},
+      {"bucket_info", "bucket", "name", "_M_dataplus", "_M_p"},
+      {"bucket_info", "layout", "current_index", "layout", "normal",
+       "num_shards"},
+      {"new_num_shards"}}},
+    {"RGWBucketReshard::do_reshard",
+     RGW_HP_RESHARD_DO,
+     {{"current", "layout", "normal", "num_shards"},
+      {"target", "layout", "normal", "num_shards"}}},
+    {"RGWBucketReshard::reshard_process",
+     RGW_HP_RESHARD_PROC,
+     {{"reshard_stage"}}},
+    {"cls_rgw_bi_list",
+     RGW_HP_RESHARD_BI_LIST,
+     {{"oid", "_M_string_length"},
+      {"oid", "_M_dataplus", "_M_p"},
+      {"entries", "_M_impl", "_M_node", "_M_size"},
+      {"is_truncated"}}},
+    {"RGWRados::block_while_resharding",
+     RGW_HP_RESHARD_BLOCK,
+     {{"bs", "shard_id"},
+      {"obj_instance", "key", "name", "_M_string_length"},
+      {"obj_instance", "key", "name", "_M_dataplus", "_M_p"},
+      {"bucket_info", "bucket", "name", "_M_string_length"},
+      {"bucket_info", "bucket", "name", "_M_dataplus", "_M_p"},
+      {"dpp"}}},
+    {"RGWReshardWait::wait", RGW_HP_RESHARD_WAIT, {}},
     {"RGWObjectExpirer::garbage_single_object",
      RGW_HP_OBJEXP,
      {{"hint", "bucket_name", "_M_string_length"},
@@ -169,10 +217,31 @@ static bool trace_all = false;
 static bool csv_enabled = false;
 static std::string csv_output_file = "rgwtrace_events.csv";
 static FILE *csv_fp = nullptr;
-static bool header_printed = false;
-static bool bg_header_printed = false;
 static int probe_mode = RGW_PROBE_FG;
 static std::set<int> process_ids;
+static ReshardTracker reshard_tracker;
+
+struct PendingRadosEntry {
+  uint64_t last_seen_ns = 0;
+  std::vector<struct rgw_rados_op_v> ops;
+};
+struct CompletedFgContext {
+  uint64_t finish_stamp = 0;
+  uint32_t remaining_inflight = 0;
+  std::string bucket;
+  std::string target;
+};
+static bool rados_tracing_enabled = false;
+static std::map<std::pair<uint32_t, uint64_t>, PendingRadosEntry>
+    pending_rados_ops;
+static std::map<std::pair<uint32_t, uint64_t>, CompletedFgContext>
+    recent_completed_fg;
+static HotIndexShardTracker hot_index_tracker;
+static uint64_t last_rados_reap_ns = 0;
+static uint64_t last_stuck_scan_ns = 0;
+static std::map<std::pair<uint32_t, uint64_t>, uint64_t> last_fg_stuck_alert_ns;
+static std::map<std::pair<uint64_t, uint64_t>, uint64_t>
+    last_async_stuck_alert_ns;
 
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
                            va_list args) {
@@ -223,17 +292,277 @@ static std::string csv_escape(const std::string &s) {
   return out;
 }
 
-static void print_console_header() {
-  printf("%8s  %8s  %-6s  %-18s  %6s  %10s  %8s  %8s  %8s  %8s  %8s  %8s  %8s  %s\n",
-         "pid", "req", "method", "op", "status", "size",
-         "sched", "auth", "perm", "data", "exec", "resp", "total", "target");
-  fflush(stdout);
+static uint64_t now_boot_ns() {
+  struct timespec ts {};
+  if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return 0;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+         static_cast<uint64_t>(ts.tv_nsec);
 }
 
-static void print_bg_console_header() {
-  printf("%8s  %8s  %-10s  %10s  %6s  %10s  %s\n",
-         "pid", "tid", "activity", "items", "ret", "lat_us", "target");
-  fflush(stdout);
+static int64_t boot_to_realtime_offset_ns() {
+  struct timespec rt {}, bt {};
+  clock_gettime(CLOCK_REALTIME, &rt);
+  clock_gettime(CLOCK_BOOTTIME, &bt);
+  int64_t rt_ns = static_cast<int64_t>(rt.tv_sec) * 1000000000LL + rt.tv_nsec;
+  int64_t bt_ns = static_cast<int64_t>(bt.tv_sec) * 1000000000LL + bt.tv_nsec;
+  return rt_ns - bt_ns;
+}
+
+static std::string format_wall_time_ms() {
+  struct timespec ts {};
+  clock_gettime(CLOCK_REALTIME, &ts);
+  struct tm tm_now {};
+  localtime_r(&ts.tv_sec, &tm_now);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03ld", tm_now.tm_hour,
+           tm_now.tm_min, tm_now.tm_sec, ts.tv_nsec / 1000000L);
+  return std::string(buf);
+}
+
+static void reap_pending_rados_ops(uint64_t now_ns) {
+  if (pending_rados_ops.empty() && recent_completed_fg.empty()) return;
+  bool over_cap =
+      pending_rados_ops.size() > 2048 || recent_completed_fg.size() > 4096;
+  if (!over_cap && last_rados_reap_ns != 0 &&
+      now_ns >= last_rados_reap_ns &&
+      (now_ns - last_rados_reap_ns) < 1000000000ULL) {
+    return;
+  }
+  last_rados_reap_ns = now_ns;
+  uint64_t ttl_ns = over_cap ? 5000000000ULL : 30000000000ULL;
+  for (auto it = pending_rados_ops.begin(); it != pending_rados_ops.end();) {
+    if (now_ns > it->second.last_seen_ns &&
+        (now_ns - it->second.last_seen_ns) > ttl_ns) {
+      it = pending_rados_ops.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  uint64_t fg_ttl_ns = over_cap ? 10000000000ULL : 60000000000ULL;
+  for (auto it = recent_completed_fg.begin();
+       it != recent_completed_fg.end();) {
+    if (now_ns > it->second.finish_stamp &&
+        (now_ns - it->second.finish_stamp) > fg_ttl_ns) {
+      it = recent_completed_fg.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+static void scan_stuck_inflight_ops(int ops_fd, int rados_ops_fd,
+                                    uint64_t now_ns) {
+  if (ops_fd < 0 || now_ns == 0) return;
+  if (last_stuck_scan_ns != 0 && now_ns >= last_stuck_scan_ns &&
+      (now_ns - last_stuck_scan_ns) < 1000000000ULL) {
+    return;
+  }
+  last_stuck_scan_ns = now_ns;
+
+  std::map<uint32_t, bool> pid_alive;
+  auto is_pid_alive = [&](uint32_t pid) -> bool {
+    if (pid == 0) return false;
+    auto it = pid_alive.find(pid);
+    if (it != pid_alive.end()) return it->second;
+    bool ok = (kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM);
+    pid_alive[pid] = ok;
+    return ok;
+  };
+
+  constexpr size_t kMaxMapScan = 16384;
+  constexpr size_t kMaxPrintPerTick = 10;
+
+  // 1. Snapshot live in-flight RADOS ops grouped by (pid, rgw_req_id).
+  std::map<std::pair<uint32_t, uint64_t>, std::vector<struct rgw_rados_op_v>>
+      inflight_rados;
+  std::set<std::pair<uint64_t, uint64_t>> active_async_keys;
+  if (rados_tracing_enabled && rados_ops_fd >= 0) {
+    struct client_op_k rkey {}, rnext {};
+    const void *rcur = nullptr;
+    std::set<std::pair<uint64_t, uint64_t>> visited;
+    for (size_t step = 0;
+         step < kMaxMapScan &&
+         bpf_map_get_next_key(rados_ops_fd, rcur, &rnext) == 0;
+         ++step) {
+      auto rk = std::make_pair(static_cast<uint64_t>(rnext.cid),
+                               static_cast<uint64_t>(rnext.tid));
+      if (visited.insert(rk).second) {
+        struct rgw_rados_op_v rval {};
+        if (bpf_map_lookup_elem(rados_ops_fd, &rnext, &rval) == 0 &&
+            rval.rgw_req_id != 0 && rval.rados.sent_stamp != 0 &&
+            is_pid_alive(rval.rados.pid)) {
+          inflight_rados[std::make_pair(rval.rados.pid,
+                                        static_cast<uint64_t>(rval.rgw_req_id))]
+              .push_back(rval);
+        }
+      }
+      rkey = rnext;
+      rcur = &rkey;
+    }
+  }
+
+  // 2. Scan live in-flight foreground RGW ops in BPF map `ops`.
+  std::set<std::pair<uint32_t, uint64_t>> active_fg_keys;
+  std::vector<struct rgw_op_v> due_fg;
+  {
+    struct rgw_op_k okey {}, onext {};
+    const void *ocur = nullptr;
+    for (size_t step = 0;
+         step < kMaxMapScan &&
+         bpf_map_get_next_key(ops_fd, ocur, &onext) == 0;
+         ++step) {
+      auto fk = std::make_pair(onext.pid, static_cast<uint64_t>(onext.req_id));
+      if (active_fg_keys.insert(fk).second) {
+        struct rgw_op_v oval {};
+        if (bpf_map_lookup_elem(ops_fd, &onext, &oval) == 0 &&
+            oval.start_stamp != 0 && now_ns > oval.start_stamp &&
+            (now_ns - oval.start_stamp) >= RGW_STUCK_THRESHOLD_NS &&
+            is_pid_alive(oval.pid)) {
+          auto ait = last_fg_stuck_alert_ns.find(fk);
+          if (ait == last_fg_stuck_alert_ns.end() ||
+              (now_ns >= ait->second &&
+               (now_ns - ait->second) >= RGW_STUCK_THRESHOLD_NS)) {
+            due_fg.push_back(oval);
+          }
+        }
+      }
+      okey = onext;
+      ocur = &okey;
+    }
+  }
+
+  // 3. Emit stuck foreground RGW ops (oldest first) with live in-flight RADOS.
+  int64_t rt_off = 0;
+  if (!due_fg.empty()) {
+    rt_off = boot_to_realtime_offset_ns();
+    std::sort(due_fg.begin(), due_fg.end(),
+              [](const struct rgw_op_v &a, const struct rgw_op_v &b) {
+                return a.start_stamp < b.start_stamp;
+              });
+    size_t limit = std::min(kMaxPrintPerTick, due_fg.size());
+    for (size_t i = 0; i < limit; ++i) {
+      const auto &ov = due_fg[i];
+      auto fk = std::make_pair(ov.pid, static_cast<uint64_t>(ov.req_id));
+      last_fg_stuck_alert_ns[fk] = now_ns;
+      auto rit = inflight_rados.find(fk);
+      size_t n_rados = (rit != inflight_rados.end()) ? rit->second.size() : 0;
+      std::string line = format_rgw_stuck_op_line(ov, now_ns, n_rados, rt_off);
+      printf("%s\n", line.c_str());
+      if (rit != inflight_rados.end()) {
+        auto &rvec = rit->second;
+        std::sort(rvec.begin(), rvec.end(),
+                  [](const struct rgw_rados_op_v &a,
+                     const struct rgw_rados_op_v &b) {
+                    return a.rados.sent_stamp < b.rados.sent_stamp;
+                  });
+        size_t rlim = std::min<size_t>(4, rvec.size());
+        for (size_t j = 0; j < rlim; ++j) {
+          std::string rline =
+              format_rgw_stuck_rados_line(rvec[j], now_ns, false, rt_off);
+          printf("%s\n", rline.c_str());
+        }
+      }
+    }
+    if (due_fg.size() > limit) {
+      printf("  ... (+%zu more stuck rgw ops)\n", due_fg.size() - limit);
+    }
+    for (size_t i = limit; i < due_fg.size(); ++i) {
+      auto fk = std::make_pair(due_fg[i].pid,
+                               static_cast<uint64_t>(due_fg[i].req_id));
+      last_fg_stuck_alert_ns[fk] = now_ns;
+    }
+  }
+
+  // 4. Emit stuck orphaned async RADOS ops whose parent RGW op already exited.
+  std::vector<struct rgw_rados_op_v> due_async;
+  for (const auto &kv : inflight_rados) {
+    if (active_fg_keys.count(kv.first) > 0) continue;
+    for (const auto &rop : kv.second) {
+      auto ak = std::make_pair(static_cast<uint64_t>(rop.rados.cid),
+                               static_cast<uint64_t>(rop.rados.tid));
+      active_async_keys.insert(ak);
+      if (now_ns > rop.rados.sent_stamp &&
+          (now_ns - rop.rados.sent_stamp) >= RGW_STUCK_THRESHOLD_NS) {
+        auto ait = last_async_stuck_alert_ns.find(ak);
+        if (ait == last_async_stuck_alert_ns.end() ||
+            (now_ns >= ait->second &&
+             (now_ns - ait->second) >= RGW_STUCK_THRESHOLD_NS)) {
+          due_async.push_back(rop);
+        }
+      }
+    }
+  }
+  if (!due_async.empty()) {
+    if (rt_off == 0) rt_off = boot_to_realtime_offset_ns();
+    std::sort(due_async.begin(), due_async.end(),
+              [](const struct rgw_rados_op_v &a,
+                 const struct rgw_rados_op_v &b) {
+                return a.rados.sent_stamp < b.rados.sent_stamp;
+              });
+    size_t limit = std::min(kMaxPrintPerTick, due_async.size());
+    for (size_t i = 0; i < limit; ++i) {
+      std::string line =
+          format_rgw_stuck_rados_line(due_async[i], now_ns, true, rt_off);
+      printf("%s\n", line.c_str());
+    }
+    if (due_async.size() > limit) {
+      printf("  ... (+%zu more stuck async rados ops)\n",
+             due_async.size() - limit);
+    }
+    for (const auto &rop : due_async) {
+      auto ak = std::make_pair(static_cast<uint64_t>(rop.rados.cid),
+                               static_cast<uint64_t>(rop.rados.tid));
+      last_async_stuck_alert_ns[ak] = now_ns;
+    }
+  }
+
+  // 5. Prune alert history for ops that are no longer in flight.
+  for (auto it = last_fg_stuck_alert_ns.begin();
+       it != last_fg_stuck_alert_ns.end();) {
+    if (active_fg_keys.count(it->first) == 0) {
+      it = last_fg_stuck_alert_ns.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = last_async_stuck_alert_ns.begin();
+       it != last_async_stuck_alert_ns.end();) {
+    if (active_async_keys.count(it->first) == 0) {
+      it = last_async_stuck_alert_ns.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+static int handle_rados_event(const struct rgw_rados_op_v *ev) {
+  if (ev->rgw_req_id == 0 || ev->rados.pid == 0) return 0;
+  auto key = std::make_pair(ev->rados.pid, static_cast<uint64_t>(ev->rgw_req_id));
+
+  auto cit = recent_completed_fg.find(key);
+  if (cit != recent_completed_fg.end()) {
+    hot_index_tracker.record(cit->second.bucket, *ev);
+    if (rados_op_latency_us(ev->rados) >= RGW_RADOS_SLOW_US ||
+        ev->resends > 0) {
+      std::string line = format_rgw_async_rados_line(
+          *ev, cit->second.target, boot_to_realtime_offset_ns());
+      printf("%s\n", line.c_str());
+    }
+    if (cit->second.remaining_inflight <= 1) {
+      recent_completed_fg.erase(cit);
+    } else {
+      cit->second.remaining_inflight--;
+    }
+    return 0;
+  }
+
+  auto &entry = pending_rados_ops[key];
+  entry.last_seen_ns =
+      (ev->rados.finish_stamp != 0) ? ev->rados.finish_stamp : now_boot_ns();
+  if (entry.ops.size() < 4096) {
+    entry.ops.push_back(*ev);
+  }
+  return 0;
 }
 
 static int handle_fg_event(const struct rgw_op_v *ev) {
@@ -258,26 +587,78 @@ static int handle_fg_event(const struct rgw_op_v *ev) {
 
   RgwStageLatencies lat = compute_rgw_stage_latencies(*ev, op, status, method);
 
-  if (!header_printed) {
-    print_console_header();
-    header_printed = true;
+  std::vector<struct rgw_rados_op_v> rados_ops;
+  auto r_it = pending_rados_ops.find(
+      std::make_pair(ev->pid, static_cast<uint64_t>(ev->req_id)));
+  if (r_it != pending_rados_ops.end()) {
+    rados_ops = std::move(r_it->second.ops);
+    pending_rados_ops.erase(r_it);
+    std::sort(rados_ops.begin(), rados_ops.end(),
+              [](const struct rgw_rados_op_v &a, const struct rgw_rados_op_v &b) {
+                if (a.rados.sent_stamp != b.rados.sent_stamp) {
+                  return a.rados.sent_stamp < b.rados.sent_stamp;
+                }
+                return a.rados.tid < b.rados.tid;
+              });
   }
 
-  printf("%8u  %8llu  %-6s  %-18s  %6d  %10llu  %8llu  %8llu  %8llu  %8llu  %8llu  %8llu  %8llu  %s\n",
+  uint64_t rados_sum_us = 0;
+  for (const auto &rop : rados_ops) {
+    rados_sum_us += rados_op_latency_us(rop.rados);
+    hot_index_tracker.record(bucket, rop);
+  }
+  if (rados_tracing_enabled && ev->rados_op_count > rados_ops.size() &&
+      recent_completed_fg.size() < 8192) {
+    auto key = std::make_pair(ev->pid, static_cast<uint64_t>(ev->req_id));
+    recent_completed_fg[key] = CompletedFgContext{
+        ev->finish_stamp,
+        ev->rados_op_count - static_cast<uint32_t>(rados_ops.size()),
+        bucket,
+        target,
+    };
+  }
+
+  int64_t rt_off = boot_to_realtime_offset_ns();
+  std::string stalls = format_rgw_op_stalls(
+      *ev, lat, op, status, rados_ops, rados_tracing_enabled, rt_off);
+  std::string ts = format_boot_ts_ms(ev->finish_stamp, rt_off);
+  if (ts.empty()) ts = format_wall_time_ms();
+
+  printf("%s rgw pid %u req %llu %s %s status %d size %llu target %s "
+         "sched %llu auth %llu perm %llu data %llu exec %llu resp %llu total %llu",
+         ts.c_str(),
          ev->pid,
          static_cast<unsigned long long>(ev->req_id),
          method.c_str(),
          op.c_str(),
          status,
          static_cast<unsigned long long>(obj_sz),
+         target.c_str(),
          static_cast<unsigned long long>(lat.sched_us),
          static_cast<unsigned long long>(lat.auth_us),
          static_cast<unsigned long long>(lat.perm_us),
          static_cast<unsigned long long>(lat.data_us),
          static_cast<unsigned long long>(lat.exec_us),
          static_cast<unsigned long long>(lat.resp_us),
-         static_cast<unsigned long long>(lat.total_us),
-         target.c_str());
+         static_cast<unsigned long long>(lat.total_us));
+  if (!stalls.empty()) {
+    printf(" stalls %s", stalls.c_str());
+  }
+  if (rados_tracing_enabled) {
+    printf(" rados_ops %zu rados_us %llu",
+           rados_ops.size(),
+           static_cast<unsigned long long>(rados_sum_us));
+    if (ev->rados_op_count > rados_ops.size()) {
+      printf(" rados_inflight %u",
+             ev->rados_op_count - static_cast<uint32_t>(rados_ops.size()));
+    }
+  }
+  printf("\n");
+
+  for (const auto &rop : rados_ops) {
+    std::string rline = format_rgw_rados_op_line(rop, rt_off);
+    printf("%s\n", rline.c_str());
+  }
 
   if (csv_fp != nullptr) {
     fprintf(csv_fp,
@@ -301,41 +682,81 @@ static int handle_fg_event(const struct rgw_op_v *ev) {
   return 0;
 }
 
+static void emit_reshard_lines(const std::vector<ReshardOutputLine> &lines) {
+  if (lines.empty()) return;
+  std::string ts = format_wall_time_ms();
+  for (const auto &item : lines) {
+    printf("%s [bg:reshard] %s\n", ts.c_str(), item.line.c_str());
+    if (csv_fp != nullptr) {
+      if (probe_mode == RGW_PROBE_BG) {
+        fprintf(csv_fp, "%u,%u,reshard,%s,%d,%llu,%s\n",
+                item.pid, item.tid,
+                csv_escape(item.event).c_str(),
+                item.ret,
+                static_cast<unsigned long long>(item.lat_us),
+                csv_escape(item.detail).c_str());
+      } else {
+        std::string op_col = "reshard:" + item.event;
+        fprintf(csv_fp,
+                "%u,%u,BG,%s,%d,0,0,0,0,0,%llu,0,%llu,%s,%s\n",
+                item.pid, item.tid,
+                csv_escape(op_col).c_str(),
+                item.ret,
+                static_cast<unsigned long long>(item.lat_us),
+                static_cast<unsigned long long>(item.lat_us),
+                csv_escape(item.bucket).c_str(),
+                csv_escape(item.detail).c_str());
+      }
+    }
+  }
+}
+
 static int handle_bg_event(const struct rgw_bg_v *ev) {
   if (ev->start_stamp == 0 || ev->finish_stamp < ev->start_stamp) return 0;
 
   uint64_t lat_us = (ev->finish_stamp - ev->start_stamp) / 1000;
   const char *activity = rgw_bg_activity_name(ev->bg_type);
   std::string target = format_rgw_bg_target(*ev);
+  std::string ts = format_wall_time_ms();
 
-  if (probe_mode == RGW_PROBE_BG) {
-    if (!bg_header_printed) {
-      print_bg_console_header();
-      bg_header_printed = true;
-    }
-    printf("%8u  %8u  %-10s  %10llu  %6d  %10llu  %s\n",
-           ev->pid, ev->tid, activity,
-           static_cast<unsigned long long>(ev->count),
-           ev->ret,
-           static_cast<unsigned long long>(lat_us),
-           target.c_str());
-    if (csv_fp != nullptr) {
-      fprintf(csv_fp, "%u,%u,%s,%llu,%d,%llu,%s\n",
+  std::ostringstream detail;
+  switch (ev->bg_type) {
+    case RGW_BG_GC:
+      detail << "shard=" << target << " refcount_puts=" << ev->count
+             << " ret=" << ev->ret << " lat_us=" << lat_us;
+      break;
+    case RGW_BG_LC:
+    case RGW_BG_QUOTA:
+      detail << "bucket=" << target << " ret=" << ev->ret
+             << " lat_us=" << lat_us;
+      break;
+    case RGW_BG_USAGE:
+      detail << "shard=" << target << " ret=" << ev->ret
+             << " lat_us=" << lat_us;
+      break;
+    case RGW_BG_NOTIFY:
+      detail << "entries=" << ev->count << " ret=" << ev->ret
+             << " lat_us=" << lat_us << " target=" << target;
+      break;
+    case RGW_BG_OBJEXP:
+    default:
+      detail << "target=" << target << " ret=" << ev->ret
+             << " lat_us=" << lat_us;
+      break;
+  }
+
+  printf("%s [bg:%s] pid=%u tid=%u %s\n",
+         ts.c_str(), activity, ev->pid, ev->tid, detail.str().c_str());
+
+  if (csv_fp != nullptr) {
+    if (probe_mode == RGW_PROBE_BG) {
+      fprintf(csv_fp, "%u,%u,%s,done,%d,%llu,%s\n",
               ev->pid, ev->tid,
               csv_escape(activity).c_str(),
-              static_cast<unsigned long long>(ev->count),
               ev->ret,
               static_cast<unsigned long long>(lat_us),
-              csv_escape(target).c_str());
-    }
-  } else {
-    printf("[bg] pid=%u tid=%u activity=%s items=%llu ret=%d lat_us=%llu target=%s\n",
-           ev->pid, ev->tid, activity,
-           static_cast<unsigned long long>(ev->count),
-           ev->ret,
-           static_cast<unsigned long long>(lat_us),
-           target.c_str());
-    if (csv_fp != nullptr) {
+              csv_escape(detail.str()).c_str());
+    } else {
       fprintf(csv_fp,
               "%u,%u,BG,%s,%d,%llu,0,0,0,0,%llu,0,%llu,,%s\n",
               ev->pid, ev->tid,
@@ -355,8 +776,16 @@ static int handle_event(void *ctx, void *data, size_t size) {
   if (size == sizeof(struct rgw_op_v)) {
     return handle_fg_event(static_cast<const struct rgw_op_v *>(data));
   }
+  if (size == sizeof(struct rgw_rados_op_v)) {
+    return handle_rados_event(static_cast<const struct rgw_rados_op_v *>(data));
+  }
   if (size == sizeof(struct rgw_bg_v)) {
     return handle_bg_event(static_cast<const struct rgw_bg_v *>(data));
+  }
+  if (size == sizeof(struct rgw_reshard_v)) {
+    emit_reshard_lines(reshard_tracker.handle_event(
+        *static_cast<const struct rgw_reshard_v *>(data)));
+    return 0;
   }
   return 0;
 }
@@ -666,11 +1095,11 @@ static const AttachSpec ATTACH_LIST[] = {
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_rate_limit; }},
     {"RadosWriter::drain", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_writer_drain; }},
-    {"end_header", RGW_PROBE_FG, false, false,
+    {"end_header", RGW_PROBE_FG | RGW_PROBE_BG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_end_header; }},
     {"rgw_log_op", RGW_PROBE_FG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_log_op; }},
-    {"req_state::~req_state", RGW_PROBE_FG, false, true,
+    {"req_state::~req_state", RGW_PROBE_FG | RGW_PROBE_BG, false, true,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_req_state_dtor; }},
     {"RGWGC::process", RGW_PROBE_BG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_gc_process_enter; }},
@@ -682,10 +1111,28 @@ static const AttachSpec ATTACH_LIST[] = {
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_lc_set_entry; }},
     {"cls_rgw_lc_rm_entry", RGW_PROBE_BG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_lc_rm_entry; }},
+    {"RGWRados::check_bucket_shards", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_check_bucket_shards; }},
+    {"RGWRados::add_bucket_to_reshard", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_add_bucket_to_reshard; }},
     {"RGWReshard::process_entry", RGW_PROBE_BG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_reshard_enter; }},
     {"RGWReshard::process_entry", RGW_PROBE_BG, true, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_reshard_exit; }},
+    {"RGWBucketReshard::do_reshard", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_do_reshard_enter; }},
+    {"RGWBucketReshard::do_reshard", RGW_PROBE_BG, true, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_do_reshard_exit; }},
+    {"RGWBucketReshard::reshard_process", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_reshard_process_enter; }},
+    {"cls_rgw_bi_list", RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_bi_list_enter; }},
+    {"cls_rgw_bi_list", RGW_PROBE_BG, true, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uretprobe_bi_list_exit; }},
+    {"RGWRados::block_while_resharding", RGW_PROBE_FG | RGW_PROBE_BG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_block_while_resharding; }},
+    {"RGWReshardWait::wait", RGW_PROBE_FG, false, false,
+     [](struct rgwtrace_bpf *s) { return s->progs.uprobe_reshard_wait; }},
     {"RGWObjectExpirer::garbage_single_object", RGW_PROBE_BG, false, false,
      [](struct rgwtrace_bpf *s) { return s->progs.uprobe_objexp_enter; }},
     {"RGWObjectExpirer::garbage_single_object", RGW_PROBE_BG, true, false,
@@ -1066,6 +1513,167 @@ static int do_export_json(DwarfParser &dwarfparser, const TraceTarget &target) {
   return 0;
 }
 
+static bool load_rados_dwarf_data(
+    const TraceTarget &target,
+    DwarfParser &rados_dp,
+    std::vector<std::string> &rados_lib_paths,
+    RadosRodataOffsets &rados_off) {
+  int first_pid = target.pids.empty() ? -1 : *target.pids.begin();
+  std::string librados_path = find_library_path("librados.so.2", first_pid);
+  std::string libceph_common_path =
+      find_library_path("libceph-common.so.2", first_pid);
+  if (librados_path.empty() && libceph_common_path.empty()) {
+    cerr << "Warning: librados.so.2 / libceph-common.so.2 not found; "
+            "per-op RADOS breakdown disabled" << endl;
+    return false;
+  }
+
+  rados_lib_paths.clear();
+  if (!librados_path.empty()) rados_lib_paths.push_back(librados_path);
+  if (!libceph_common_path.empty()) rados_lib_paths.push_back(libceph_common_path);
+
+  radostrace_register_layout_requests(rados_dp);
+
+  auto host_view = [first_pid](const std::string &p) -> std::string {
+    return (first_pid == -1) ? p : proc_root_path(first_pid, p);
+  };
+
+  bool loaded = false;
+  if (!libceph_common_path.empty()) {
+    std::string bid = get_elf_build_id(host_view(libceph_common_path));
+    if (!bid.empty() &&
+        rados_dp.import_from_embedded(
+            {{get_basename(libceph_common_path), bid}}, "radostrace")) {
+      loaded = true;
+    }
+  }
+  if (!loaded) {
+    clog << "Parsing librados/libceph-common DWARF for RADOS op breakdown" << endl;
+    for (const auto &p : rados_lib_paths) {
+      rados_dp.add_module(host_view(p));
+    }
+    rados_dp.parse();
+  }
+
+  std::string err;
+  if (!radostrace_extract_offsets(rados_dp, rados_lib_paths, rados_off, &err)) {
+    cerr << "Warning: per-op RADOS breakdown disabled (" << err << ")" << endl;
+    return false;
+  }
+  return true;
+}
+
+static int attach_rados_uprobe(
+    struct bpf_program *prog,
+    DwarfParser &rados_dp,
+    const std::string &lib_path,
+    const char *func,
+    int process_id,
+    std::vector<std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>> &links) {
+  auto it_mod = rados_dp.mod_func2pc.find(get_basename(lib_path));
+  if (it_mod == rados_dp.mod_func2pc.end()) return 0;
+  auto it_pc = it_mod->second.find(func);
+  if (it_pc == it_mod->second.end() || it_pc->second == 0) return 0;
+
+  std::string attach_path =
+      (process_id == -1) ? lib_path : proc_root_path(process_id, lib_path);
+  struct bpf_link *ulink = bpf_program__attach_uprobe(
+      prog, false, process_id, attach_path.c_str(), it_pc->second);
+  std::string scope = (process_id == -1)
+                          ? "all processes"
+                          : ("PID " + std::to_string(process_id));
+  if (!ulink) {
+    cerr << "Warning: failed to attach uprobe " << func << " on " << lib_path
+         << " for " << scope << ": " << strerror(errno) << endl;
+    return 0;
+  }
+  links.emplace_back(ulink, &bpf_link__destroy);
+  clog << "uprobe " << func << " (" << get_basename(lib_path)
+       << ") attached to " << scope << endl;
+  return 1;
+}
+
+struct ElfAuxProbes {
+  std::vector<uint64_t> spawn_call_offsets;
+  uint64_t reshard_wait_offset = 0;
+};
+
+// Scan .dynsym (and .symtab if present) of the radosgw binary for:
+//   1. Boost.Asio spawned_thread_base::call<...> trampolines that initiate
+//      RADOS ops on the OS worker thread after suspending a Beast coroutine
+//      (arg = closure address on the coroutine's stack).
+//   2. RGWReshardWait::wait as a DWARF-free fallback when older embedded JSONs
+//      do not carry it yet.
+static ElfAuxProbes find_rgw_elf_aux_probes(const std::string &elf_path) {
+  ElfAuxProbes out;
+  if (elf_version(EV_CURRENT) == EV_NONE) return out;
+  int fd = open(elf_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return out;
+  Elf *elf = elf_begin(fd, ELF_C_READ, nullptr);
+  if (!elf) {
+    close(fd);
+    return out;
+  }
+
+  std::vector<GElf_Phdr> load_segs;
+  size_t phnum = 0;
+  if (elf_getphdrnum(elf, &phnum) == 0) {
+    for (size_t i = 0; i < phnum; ++i) {
+      GElf_Phdr phdr;
+      if (gelf_getphdr(elf, static_cast<int>(i), &phdr) == &phdr &&
+          phdr.p_type == PT_LOAD) {
+        load_segs.push_back(phdr);
+      }
+    }
+  }
+  auto vaddr_to_offset = [&](uint64_t vaddr) -> uint64_t {
+    for (const auto &seg : load_segs) {
+      if (vaddr >= seg.p_vaddr && vaddr < seg.p_vaddr + seg.p_memsz) {
+        return vaddr - seg.p_vaddr + seg.p_offset;
+      }
+    }
+    return vaddr;
+  };
+
+  std::set<uint64_t> seen_spawn;
+  for (Elf_Scn *scn = elf_nextscn(elf, nullptr); scn != nullptr;
+       scn = elf_nextscn(elf, scn)) {
+    GElf_Shdr shdr;
+    if (gelf_getshdr(scn, &shdr) != &shdr) continue;
+    if (shdr.sh_type != SHT_DYNSYM && shdr.sh_type != SHT_SYMTAB) continue;
+    if (shdr.sh_entsize == 0) continue;
+
+    Elf_Data *data = elf_getdata(scn, nullptr);
+    if (!data) continue;
+    size_t nsyms = shdr.sh_size / shdr.sh_entsize;
+    for (size_t i = 0; i < nsyms; ++i) {
+      GElf_Sym sym;
+      if (gelf_getsym(data, static_cast<int>(i), &sym) != &sym) continue;
+      if (sym.st_value == 0 || sym.st_shndx == SHN_UNDEF) continue;
+      if (GELF_ST_TYPE(sym.st_info) != STT_FUNC) continue;
+      const char *name = elf_strptr(elf, shdr.sh_link, sym.st_name);
+      if (!name || name[0] == '\0') continue;
+
+      if (out.reshard_wait_offset == 0 &&
+          strncmp(name, "_ZN14RGWReshardWait4wait", 24) == 0) {
+        out.reshard_wait_offset = vaddr_to_offset(sym.st_value);
+      } else if (strstr(name, "19spawned_thread_base4call") != nullptr &&
+                 (strstr(name, "librados") != nullptr ||
+                  strstr(name, "neorados") != nullptr ||
+                  strstr(name, "shard_io") != nullptr)) {
+        uint64_t off = vaddr_to_offset(sym.st_value);
+        if (seen_spawn.insert(off).second) {
+          out.spawn_call_offsets.push_back(off);
+        }
+      }
+    }
+  }
+
+  elf_end(elf);
+  close(fd);
+  return out;
+}
+
 static void close_csv() {
   if (csv_fp != nullptr) {
     fflush(csv_fp);
@@ -1090,10 +1698,40 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     clog << "Using in-kernel latency threshold: " << threshold_ms << " ms ("
          << skel->rodata->LATENCY_THRESHOLD_NS << " ns)" << endl;
   }
+  skel->rodata->ENABLE_FG_EVENTS =
+      ((probe_mode & RGW_PROBE_FG) != 0) ? 1 : 0;
+  skel->rodata->ENABLE_BG_EVENTS =
+      ((probe_mode & RGW_PROBE_BG) != 0) ? 1 : 0;
+
+  DwarfParser rados_dp(radostrace_build_probes(), radostrace_probe_units());
+  std::vector<std::string> rados_lib_paths;
+  RadosRodataOffsets rados_off;
+  bool rados_dwarf_ok = false;
+  if ((probe_mode & RGW_PROBE_FG) != 0) {
+    rados_dwarf_ok =
+        load_rados_dwarf_data(target, rados_dp, rados_lib_paths, rados_off);
+    if (rados_dwarf_ok) {
+      radostrace_apply_rodata(skel->rodata, rados_off);
+      skel->rodata->ENABLE_RADOS_OPS = 1;
+    }
+  }
+  {
+    std::string mod_name = get_basename(target.rgw_path);
+    auto it_mod = dwarfparser.mod_func2pc.find(mod_name);
+    if (it_mod != dwarfparser.mod_func2pc.end()) {
+      auto it_proc = it_mod->second.find("RGWBucketReshard::reshard_process");
+      if (it_proc != it_mod->second.end() && it_proc->second != 0) {
+        skel->rodata->HAS_RESHARD_PROCESS_PROBE = 1;
+      }
+    }
+  }
 
   uint32_t lru_entries = calc_osd_lru_map_entries(libbpf_num_possible_cpus());
+  uint32_t rados_entries = std::max<uint32_t>(lru_entries * 2, 16384);
   if (bpf_map__set_max_entries(skel->maps.ops, lru_entries) != 0 ||
-      bpf_map__set_max_entries(skel->maps.bg_ops, lru_entries) != 0) {
+      bpf_map__set_max_entries(skel->maps.bg_ops, lru_entries) != 0 ||
+      bpf_map__set_max_entries(skel->maps.coro_stacks, rados_entries) != 0 ||
+      bpf_map__set_max_entries(skel->maps.rados_ops, rados_entries) != 0) {
     cerr << "Failed to resize LRU maps to " << lru_entries << endl;
     return 1;
   }
@@ -1108,6 +1746,22 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
   rb_drops_fd = bpf_map__fd(skel->maps.rb_drops);
 
   std::vector<std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>> links;
+  std::string rgw_host_path =
+      target.pids.empty() ? target.rgw_path
+                          : proc_root_path(*target.pids.begin(), target.rgw_path);
+  ElfAuxProbes aux_probes =
+      ((probe_mode & RGW_PROBE_FG) != 0)
+          ? find_rgw_elf_aux_probes(rgw_host_path)
+          : ElfAuxProbes{};
+  if (aux_probes.reshard_wait_offset != 0) {
+    std::string mod_name = get_basename(target.rgw_path);
+    auto &f2pc = dwarfparser.mod_func2pc[mod_name];
+    if (f2pc.find("RGWReshardWait::wait") == f2pc.end() ||
+        f2pc["RGWReshardWait::wait"] == 0) {
+      f2pc["RGWReshardWait::wait"] = aux_probes.reshard_wait_offset;
+    }
+  }
+
   for (const auto &spec : ATTACH_LIST) {
     if ((probe_mode & spec.mode) == 0) continue;
     bool ok = true;
@@ -1124,10 +1778,73 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
         }
       }
     }
-    if (!ok && spec.required) {
+    if (!ok && spec.required && ((probe_mode & RGW_PROBE_FG) != 0)) {
       cerr << "Error: required probe " << spec.func
            << " failed to attach to " << target.rgw_path << endl;
       return 1;
+    }
+  }
+
+  rados_tracing_enabled = false;
+  if (rados_dwarf_ok) {
+    int rados_attached = 0;
+    for (const auto &lib_path : rados_lib_paths) {
+      if (target.pids.empty()) {
+        rados_attached += attach_rados_uprobe(
+            skel->progs.uprobe_rados_send_op, rados_dp, lib_path,
+            "Objecter::_send_op", -1, links);
+        rados_attached += attach_rados_uprobe(
+            skel->progs.uprobe_rados_finish_op, rados_dp, lib_path,
+            "Objecter::_finish_op", -1, links);
+      } else {
+        for (int pid : target.pids) {
+          rados_attached += attach_rados_uprobe(
+              skel->progs.uprobe_rados_send_op, rados_dp, lib_path,
+              "Objecter::_send_op", pid, links);
+          rados_attached += attach_rados_uprobe(
+              skel->progs.uprobe_rados_finish_op, rados_dp, lib_path,
+              "Objecter::_finish_op", pid, links);
+        }
+      }
+    }
+    if (rados_attached >= 2) {
+      rados_tracing_enabled = true;
+      int spawn_attached = 0;
+      for (uint64_t off : aux_probes.spawn_call_offsets) {
+        auto attach_one = [&](int pid) {
+          std::string attach_path =
+              (pid == -1) ? target.rgw_path
+                          : proc_root_path(pid, target.rgw_path);
+          struct bpf_link *l1 = bpf_program__attach_uprobe(
+              skel->progs.uprobe_spawn_call_enter, false, pid,
+              attach_path.c_str(), off);
+          struct bpf_link *l2 = bpf_program__attach_uprobe(
+              skel->progs.uretprobe_spawn_call_exit, true, pid,
+              attach_path.c_str(), off);
+          if (l1 && l2) {
+            links.emplace_back(l1, &bpf_link__destroy);
+            links.emplace_back(l2, &bpf_link__destroy);
+            spawn_attached++;
+          } else {
+            if (l1) bpf_link__destroy(l1);
+            if (l2) bpf_link__destroy(l2);
+          }
+        };
+        if (target.pids.empty()) {
+          attach_one(-1);
+        } else {
+          for (int pid : target.pids) {
+            attach_one(pid);
+          }
+        }
+      }
+      if (spawn_attached > 0) {
+        clog << "Attached Boost.Asio yield bridge on " << spawn_attached
+             << " RADOS trampoline(s)" << endl;
+      }
+    } else {
+      cerr << "Warning: Objecter::_send_op/_finish_op probes not attached; "
+              "per-op RADOS breakdown disabled" << endl;
     }
   }
   if (links.empty()) {
@@ -1143,7 +1860,7 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
       return 1;
     }
     if (probe_mode == RGW_PROBE_BG) {
-      fprintf(csv_fp, "pid,tid,activity,items,ret,lat_us,target\n");
+      fprintf(csv_fp, "pid,tid,activity,event,ret,lat_us,detail\n");
     } else {
       fprintf(csv_fp,
               "pid,req,method,op,status,size,sched_us,auth_us,perm_us,data_us,exec_us,resp_us,total_us,bucket,target\n");
@@ -1172,6 +1889,9 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
     cout << "No execution timeout set (unlimited)." << endl;
   }
 
+  int ops_fd = bpf_map__fd(skel->maps.ops);
+  int rados_ops_fd = bpf_map__fd(skel->maps.rados_ops);
+
   int ret = 0;
   while (!stop_requested && (!timeout_occurred || timeout_sec == -1)) {
     ret = ring_buffer__consume(rb.get());
@@ -1179,12 +1899,34 @@ static int run_tracer(DwarfParser &dwarfparser, const TraceTarget &target) {
       if (ret == -EINTR) continue;
       break;
     }
+    uint64_t loop_now = now_boot_ns();
+    if ((probe_mode & RGW_PROBE_BG) != 0) {
+      emit_reshard_lines(reshard_tracker.tick(loop_now));
+    }
+    if ((probe_mode & RGW_PROBE_FG) != 0) {
+      scan_stuck_inflight_ops(ops_fd, rados_ops_fd, loop_now);
+    }
+    if (rados_tracing_enabled) {
+      reap_pending_rados_ops(loop_now);
+    }
     if (ret == 0) {
       usleep(RINGBUF_DRAIN_INTERVAL_MS * 1000);
     }
   }
   if (ret >= 0 || ret == -EINTR) {
     ring_buffer__consume(rb.get());
+  }
+  if ((probe_mode & RGW_PROBE_BG) != 0) {
+    emit_reshard_lines(reshard_tracker.flush_snapshot(now_boot_ns()));
+  }
+  if (rados_tracing_enabled && !hot_index_tracker.empty()) {
+    auto summary = hot_index_tracker.format_summary();
+    if (!summary.empty()) {
+      printf("--- hot bucket-index shards (slow >= 50ms) ---\n");
+      for (const auto &line : summary) {
+        printf("%s\n", line.c_str());
+      }
+    }
   }
 
   if (timeout_occurred) {

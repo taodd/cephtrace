@@ -714,9 +714,19 @@ expected_header = [
     "resp_us", "total_us", "bucket", "target",
 ]
 bg_re = re.compile(
-    r"^\[bg\] pid=(\d+) tid=(\d+) activity=([a-z]+) "
-    r"items=(\d+) ret=(-?\d+) lat_us=(\d+) target=(.+)$"
+    r"^\d{2}:\d{2}:\d{2}\.\d{3} \[bg:([a-z]+)\] (.+)$"
 )
+fg_re = re.compile(
+    r"^\d{2}:\d{2}:\d{2}\.\d{3} rgw pid (\d+) req (\d+) (\S+) (\S+) "
+    r"status (\d+) size (\d+) target (\S+) "
+    r"sched (\d+) auth (\d+) perm (\d+) data (\d+) exec (\d+) resp (\d+) total (\d+)(.*)$"
+)
+rados_re = re.compile(
+    r"^rados sent (\d{2}:\d{2}:\d{2}\.\d{3}) tid (\d+) pg (\d+\.[0-9a-fA-F]+) "
+    r"osd (-?\d+) acting (\[[0-9,]*\]) ([RW]) size (\d+) lat (\d+)"
+    r"(?: resends (\d+))? object (\S+) ops (\[.+\](?:\[\d+, \d+\])?)$"
+)
+kv_re = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
 
 def fail(msg):
     sys.stderr.write(f"[FAIL] {msg}\n")
@@ -724,6 +734,7 @@ def fail(msg):
 
 fg_count = 0
 fg_ops = set()
+rados_count = 0
 bg_count = 0
 bg_activities = set()
 
@@ -732,38 +743,41 @@ with open(log_path, encoding="utf-8", errors="replace") as f:
         line = raw.strip()
         if not line:
             continue
-        if line.startswith("[bg] "):
-            m = bg_re.match(line)
-            if not m:
-                fail(f"malformed [bg] line {lineno}: {line}")
-            pid, _tid, activity, items, ret, lat_us, target = m.groups()
-            if int(pid) != want_pid:
-                fail(f"[bg] line {lineno}: pid={pid} != {want_pid}")
+        m = bg_re.match(line)
+        if m:
+            activity, rest = m.groups()
             if activity not in valid_bg:
-                fail(f"[bg] line {lineno}: unknown activity '{activity}'")
-            if int(items) < 1:
-                fail(f"[bg] line {lineno}: items={items} < 1")
-            if int(ret) != 0:
-                fail(f"[bg] line {lineno}: ret={ret} != 0 ({line})")
-            if int(lat_us) > max_lat:
-                fail(f"[bg] line {lineno}: lat_us={lat_us} > {max_lat}")
-            if not target.strip():
-                fail(f"[bg] line {lineno}: empty target")
+                fail(f"[bg:{activity}] line {lineno}: unknown activity '{activity}'")
+            kvs = dict(kv_re.findall(rest))
+            if "pid" not in kvs or int(kvs["pid"]) != want_pid:
+                fail(f"[bg:{activity}] line {lineno}: pid={kvs.get('pid')} != {want_pid}")
+            if "ret" in kvs and int(kvs["ret"]) != 0:
+                fail(f"[bg:{activity}] line {lineno}: ret={kvs['ret']} != 0 ({line})")
+            if "lat_us" in kvs and int(kvs["lat_us"]) > max_lat:
+                fail(f"[bg:{activity}] line {lineno}: lat_us={kvs['lat_us']} > {max_lat}")
             bg_count += 1
             bg_activities.add(activity)
             continue
 
-        parts = line.split()
-        if len(parts) >= 14 and parts[0].isdigit():
-            pid = int(parts[0])
-            method = parts[2]
-            op = parts[3]
-            try:
-                status = int(parts[4])
-                lats = [int(parts[i]) for i in range(6, 13)]
-            except ValueError:
-                fail(f"fg line {lineno}: non-numeric fields: {line}")
-            target = " ".join(parts[13:])
+        rm = rados_re.match(line)
+        if rm:
+            sent_s, tid_s, pg_s, osd_s, acting_s, wr_s, sz_s, lat_s, resends_s, oid_s, ops_s = rm.groups()
+            lat_v = int(lat_s)
+            if lat_v < 0 or lat_v > max_lat:
+                fail(f"rados line {lineno}: lat={lat_v} out of range ({line})")
+            if not oid_s:
+                fail(f"rados line {lineno}: empty object name ({line})")
+            rados_count += 1
+            continue
+
+        fm = fg_re.match(line)
+        if fm:
+            pid = int(fm.group(1))
+            method = fm.group(3)
+            op = fm.group(4)
+            status = int(fm.group(5))
+            target = fm.group(7)
+            lats = [int(fm.group(i)) for i in range(8, 15)]
             if pid != want_pid:
                 fail(f"fg line {lineno}: pid={pid} != {want_pid}")
             if method not in valid_methods:
@@ -786,9 +800,11 @@ with open(log_path, encoding="utf-8", errors="replace") as f:
             fg_count += 1
             fg_ops.add(op)
 
-print(f"[INFO] rgwtrace console: fg={fg_count} ops={sorted(fg_ops)} bg={bg_count} activities={sorted(bg_activities)}")
+print(f"[INFO] rgwtrace console: fg={fg_count} ops={sorted(fg_ops)} rados={rados_count} bg={bg_count} activities={sorted(bg_activities)}")
 if fg_count < min_fg:
     fail(f"rgwtrace console captured {fg_count} foreground rows, expected >= {min_fg}")
+if rados_count < min_fg:
+    fail(f"rgwtrace console captured {rados_count} correlated RADOS ops, expected >= {min_fg}")
 if "PutObj" not in fg_ops or "GetObj" not in fg_ops:
     fail(f"rgwtrace console missing PutObj/GetObj diversity: {sorted(fg_ops)}")
 if not (fg_ops & {"ListBucket", "DeleteObj", "PutLC"}):
@@ -808,7 +824,8 @@ with open(csv_path, encoding="utf-8", newline="") as f:
             if val < 0 or val > max_lat:
                 fail(f"CSV row {row_num}: {col}={val} out of range")
         if row["method"] == "BG":
-            if row["op"] not in valid_bg:
+            bg_act = row["op"].split(":", 1)[0]
+            if bg_act not in valid_bg:
                 fail(f"CSV row {row_num}: invalid bg activity '{row['op']}'")
             if row["status"] != "0":
                 fail(f"CSV row {row_num}: bg status={row['status']} != 0")
