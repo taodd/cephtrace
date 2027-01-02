@@ -108,6 +108,153 @@ struct bluestore_lat_v {
   char name[BS_LAT_NAME_LEN];
 };
 
+#define RGW_OP_NAME_LEN 64
+#define RGW_METHOD_LEN 16
+#define RGW_BUCKET_NAME_LEN 64
+#define RGW_URI_LEN 128
+
+struct rgw_op_k {
+  __u32 pid;
+  __u32 pad;
+  __u64 req_id;
+};
+
+struct rgw_op_v {
+  __u32 pid;
+  __s32 http_ret;
+  __s32 ret;
+  __s32 reshard_block_shard;
+  __u64 req_id;
+  __u64 start_stamp;
+  __u64 auth_stamp;
+  __u64 perm_stamp;
+  __u64 exec_stamp;
+  __u64 commit_stamp;
+  __u64 header_stamp;
+  __u64 log_stamp;
+  __u64 finish_stamp;
+  __u64 obj_size;
+  __s64 content_length;
+  __u64 coro_sp_top;
+  __u64 reshard_block_start;
+  __u64 reshard_block_ns;
+  __u32 reshard_block_retries;
+  __u32 reshard_waits;
+  __u32 rados_op_count;
+  __u32 pad2;
+  char method[RGW_METHOD_LEN];
+  char op_name[RGW_OP_NAME_LEN];
+  char bucket_name[RGW_BUCKET_NAME_LEN];
+  char uri[RGW_URI_LEN];
+};
+
+struct rgw_rados_op_v {
+  __u64 rgw_req_id;
+  __u64 first_resend_stamp;
+  __u32 resends;
+  __u32 pad;
+  struct client_op_v rados;
+};
+
+#define RGW_BG_TARGET_LEN 128
+
+enum rgw_bg_type {
+  RGW_BG_GC = 1,
+  RGW_BG_LC = 2,
+  RGW_BG_RESHARD = 3,
+  RGW_BG_OBJEXP = 4,
+  RGW_BG_QUOTA = 5,
+  RGW_BG_USAGE = 6,
+  RGW_BG_NOTIFY = 7,
+};
+
+enum rgw_hprobe_id {
+  RGW_HP_REQ_CTOR = 0,
+  RGW_HP_AUTH_APPLY = 10,
+  RGW_HP_PROC_AUTH = 20,
+  RGW_HP_RATE_LIMIT = 30,
+  RGW_HP_WRITER_DRAIN = 40,
+  RGW_HP_END_HEADER = 50,
+  RGW_HP_LOG_OP = 60,
+  RGW_HP_REQ_DTOR = 70,
+  RGW_HP_GC_ENTER = 100,
+  RGW_HP_CLS_REFCOUNT = 105,
+  RGW_HP_LC_SET = 110,
+  RGW_HP_LC_RM = 115,
+  RGW_HP_RESHARD = 120,
+  RGW_HP_OBJEXP = 130,
+  RGW_HP_QUOTA = 140,
+  RGW_HP_USAGE = 150,
+  RGW_HP_NOTIF_ENTER = 160,
+  RGW_HP_NOTIF_DONE = 165,
+  RGW_HP_RESHARD_CHECK = 180,
+  RGW_HP_RESHARD_ADD = 190,
+  RGW_HP_RESHARD_DO = 200,
+  RGW_HP_RESHARD_PROC = 205,
+  RGW_HP_RESHARD_BI_LIST = 210,
+  RGW_HP_RESHARD_BLOCK = 220,
+  RGW_HP_RESHARD_WAIT = 230,
+};
+
+struct rgw_bg_k {
+  __u32 pid;
+  __u32 tid;
+};
+
+struct rgw_bg_v {
+  __u32 pid;
+  __u32 tid;
+  __u32 bg_type;
+  __s32 ret;
+  __u64 start_stamp;
+  __u64 finish_stamp;
+  __u64 count;
+  __s64 shard_id;
+  char target[RGW_BG_TARGET_LEN];
+  char subtarget[RGW_BUCKET_NAME_LEN];
+};
+
+enum rgw_reshard_event_type {
+  RGW_RESHARD_EV_QUEUED = 1,
+  RGW_RESHARD_EV_START = 2,
+  RGW_RESHARD_EV_PHASE = 3,
+  RGW_RESHARD_EV_BATCH = 4,
+  RGW_RESHARD_EV_DONE = 5,
+  RGW_RESHARD_EV_CLIENT_BLOCKED = 6,
+  RGW_RESHARD_EV_CLIENT_UNBLOCKED = 7,
+};
+
+enum rgw_reshard_phase {
+  RGW_RESHARD_PHASE_INIT = 0,
+  RGW_RESHARD_PHASE_LOGRECORD = 1,
+  RGW_RESHARD_PHASE_BLOCKING = 2,
+  RGW_RESHARD_PHASE_COMMIT = 3,
+};
+
+#define RGW_RESHARD_FLAG_TRUNCATED (1u << 0)
+#define RGW_RESHARD_FLAG_DO_ENTERED (1u << 1)
+#define RGW_RESHARD_FLAG_MID_ATTACH (1u << 2)
+
+struct rgw_reshard_v {
+  __u32 pid;
+  __u32 tid;
+  __u32 ev_type;
+  __u32 phase;
+  __s32 ret;
+  __s32 shard_id;
+  __u32 old_shards;
+  __u32 new_shards;
+  __u32 flags;
+  __u32 retries;
+  __u64 stamp_ns;
+  __u64 duration_ns;
+  __u64 count;
+  __u64 op_cookie;
+  char bucket[RGW_BUCKET_NAME_LEN];
+  char detail[RGW_BG_TARGET_LEN];
+  char op_name[RGW_OP_NAME_LEN];
+};
+
 // Truncation length for object names captured from client ops and replica
 // subops; covers RBD (rbd_data.<image>.<objno>) and most CephFS/RGW data
 // objects. Longer names are cut at 63 chars.

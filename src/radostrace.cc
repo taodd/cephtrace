@@ -35,6 +35,7 @@ extern "C" {
 
 #include "bpf_ceph_types.h"
 #include "dwarf_parser.h"
+#include "radostrace_common.h"
 #include "version_utils.h"
 #include "utils.h"
 
@@ -44,7 +45,7 @@ using namespace std;
 
 typedef std::map<std::string, int> func_id_t;
 
-std::vector<std::string> probe_units = {"Objecter.cc"};
+std::vector<std::string> probe_units = radostrace_probe_units();
 
 func_id_t func_id = {
       {"Objecter::_send_op", 0},
@@ -52,30 +53,7 @@ func_id_t func_id = {
 
 };
 
-
-DwarfParser::probes_t rados_probes = {
-      {"Objecter::_send_op",
-       {{"op", "tid"},
-	{"this", "monc", "global_id"},
-        {"op", "target", "osd"},
-        {"op", "target", "base_oid", "name", "_M_string_length"},
-        {"op", "target", "base_oid", "name", "_M_dataplus", "_M_p"},
-        {"op", "target", "flags"},
-        {"op", "target", "actual_pgid", "pgid", "m_pool"},
-        {"op", "target", "actual_pgid", "pgid", "m_seed"},
-        {"op", "target", "acting", "_M_impl", "_M_start"},
-        {"op", "target", "acting", "_M_impl", "_M_finish"},
-	{"op", "ops", "m_holder", "m_start"},
-	{"op", "ops", "m_holder", "m_size"}}},
-        //{"op", "ops", "m_holder", "m_start", "op", "op", "v"}}},
-        //{"op", "ops", "m_holder", "m_start", "op", "extent", "offset", "v"},
-        //{"op", "ops", "m_holder", "m_start", "op", "extent", "length", "v"}}},
-
-      {"Objecter::_finish_op", 
-       {{"op", "tid"},
-	{"this", "monc", "global_id"},
-	{"op", "target", "osd"}}}
-};
+DwarfParser::probes_t rados_probes = radostrace_build_probes();
 
 volatile sig_atomic_t timeout_occurred = 0;
 volatile sig_atomic_t got_sigint = 0;
@@ -83,15 +61,6 @@ volatile sig_atomic_t got_sigint = 0;
 // CSV Output
 bool export_csv = false;
 std::string csv_output_file = "radostrace_events.csv";
-
-const char * ceph_osd_op_str(int opc) {
-    const char *op_str = NULL;
-#define GENERATE_CASE_ENTRY(op, opcode, str)	case CEPH_OSD_OP_##op: op_str=str; break;
-    switch (opc) {
-    __CEPH_FORALL_OSD_OPS(GENERATE_CASE_ENTRY)
-    }
-    return op_str;
-}
 
 void signal_handler(int signum){
   if (signum == SIGINT || signum == SIGTERM) {
@@ -200,45 +169,10 @@ static int print_event(const struct client_op_v *op_v, bool complete) {
     static FieldWidths widths;
     static bool firsttime = true;
     
-    // Compile acting OSD list
-    std::stringstream acting_osd_list;
-    acting_osd_list << "[";
-    {
-        bool first = true;
-        for (int i = 0; i < MAX_ACTING; ++i) {
-            if (op_v->acting[i] < 0) break;
-            if (!first) acting_osd_list << ",";
-            acting_osd_list << op_v->acting[i];
-            first = false;
-        }
-        acting_osd_list << "]";
-    }
-    std::string acting_str = acting_osd_list.str();
-
-    // Compile Ops list
-    std::stringstream ops_list;
+    // Compile acting OSD list and Ops list via shared radostrace_common.h
+    std::string acting_str = format_rados_acting(op_v->acting);
     bool print_offset_length = false;
-    ops_list << "[";
-    __u32 shown_ops = op_v->ops_size < MAX_CLIENT_OPS ? op_v->ops_size
-                                                      : MAX_CLIENT_OPS;
-    for (__u32 i = 0; i < shown_ops; ++i) {
-        if (i) ops_list << " ";
-        if (ceph_osd_op_extent(op_v->ops[i])) {
-            ops_list << ceph_osd_op_str(op_v->ops[i]);
-            print_offset_length = true;
-        } else if (ceph_osd_op_call(op_v->ops[i])) {
-            ops_list << "call(" << op_v->cls_ops[i].cls_name
-                   << "." << op_v->cls_ops[i].method_name << ")";
-        } else {
-            ops_list << ceph_osd_op_str(op_v->ops[i]);
-        }
-    }
-    if (op_v->ops_size > shown_ops) {
-        if (shown_ops) ops_list << " ";
-        ops_list << "...+" << (op_v->ops_size - shown_ops);
-    }
-    ops_list << "]";
-    std::string ops_str = ops_list.str();
+    std::string ops_str = format_rados_ops(*op_v, &print_offset_length, " ");
 
     uint64_t latency_us =
         (op_v->finish_stamp >= op_v->sent_stamp)
@@ -648,12 +582,7 @@ int main(int argc, char **argv) {
 
   DwarfParser dwarfparser(rados_probes, probe_units);
   // Layout facts the BPF program needs; must be registered before parse().
-  dwarfparser.request_type_size("OSDOp");
-  dwarfparser.request_member_offset("OSDOp", {"indata", "_carriage"});
-  dwarfparser.request_member_offset("OSDOp", {"op", "extent", "offset"});
-  dwarfparser.request_member_offset("OSDOp", {"op", "extent", "length"});
-  dwarfparser.request_member_offset("OSDOp", {"op", "cls", "class_len"});
-  dwarfparser.request_member_offset("OSDOp", {"op", "cls", "method_len"});
+  radostrace_register_layout_requests(dwarfparser);
 
   // Use the new function to find library paths dynamically
   std::string librbd_path = find_library_path("librbd.so.1", process_id);
@@ -775,168 +704,29 @@ int main(int argc, char **argv) {
    * Values differ between Ceph versions due to struct layout changes.
    */
 
-  // Struct layout the BPF program needs to walk the OSDOp vector and reach a
-  // class-method call's cls/method names.  Taken from the target's own DWARF:
-  // OSDOp shrank in Squid when buffer::list did, and a release-keyed table of
-  // sizes silently produces garbage the next time a layout moves -- the same
-  // reasoning that made osdtrace resolve sizeof(OSDOp) from DWARF.  All three
-  // traced libraries are searched because any of them may carry the type.
-  const std::string layout_mods[] = {libceph_common_path, librados_path,
-                                     librbd_path};
-  bool layout_ok = true;
-
-  auto need_size = [&](const char *type) -> __u32 {
-    for (const auto& mod : layout_mods) {
-      int v = dwarfparser.get_type_size(mod, type);
-      if (v > 0) return static_cast<__u32>(v);
-    }
-    cerr << "No size for " << type << " in the DWARF data" << endl;
-    layout_ok = false;
-    return 0;
-  };
-
-  auto need_off = [&](const char *type,
-                      const std::vector<std::string>& path) -> __u32 {
-    for (const auto& mod : layout_mods) {
-      int v = dwarfparser.get_member_offset(mod, type, path);
-      if (v >= 0) return static_cast<__u32>(v);
-    }
-    cerr << "No offset for " << DwarfParser::member_offset_key(type, path)
-         << " in the DWARF data" << endl;
-    layout_ok = false;
-    return 0;
-  };
-
-  skel->rodata->CEPH_OSD_OP_SIZE = need_size("OSDOp");
-  // buffer::list begins with buffers_t (_root + _tail = 16 bytes) immediately
-  // followed by _carriage; _buffers._root.next is at carriage_off - 16.
-  // Keep querying indata._carriage so all embedded DWARF JSONs stay compatible.
-  __u32 carriage_off = need_off("OSDOp", {"indata", "_carriage"});
-  if (layout_ok && carriage_off < 16) {
-    cerr << "Invalid OSDOp::indata._carriage offset: " << carriage_off << endl;
-    layout_ok = false;
-  } else if (carriage_off >= 16) {
-    skel->rodata->CEPH_OSD_OP_BUFFER_HEAD_OFFSET = carriage_off - 16;
-  }
-  skel->rodata->CEPH_OSD_OP_EXTENT_OFFSET_OFFSET =
-      need_off("OSDOp", {"op", "extent", "offset"});
-  skel->rodata->CEPH_OSD_OP_EXTENT_LENGTH_OFFSET =
-      need_off("OSDOp", {"op", "extent", "length"});
-  skel->rodata->CEPH_OSD_OP_CLS_CLASS_OFFSET =
-      need_off("OSDOp", {"op", "cls", "class_len"});
-  skel->rodata->CEPH_OSD_OP_CLS_METHOD_OFFSET =
-      need_off("OSDOp", {"op", "cls", "method_len"});
-
-  // ptr_node and raw live in namespace ceph::buffer, which the DWARF type
-  // cache does not index (iterate_types_in_cu skips DW_TAG_namespace), so
-  // these two stay fixed.  Unlike the OSDOp layout they have never been
-  // version-gated here.
-  skel->rodata->CEPH_OSD_OP_BUFFER_RAW_OFFSET = 8;      // offset to _raw in ptr_node
-  skel->rodata->CEPH_OSD_OP_BUFFER_OFF_OFFSET = 16;     // offset to _off in ptr_node
-  skel->rodata->CEPH_OSD_OP_BUFFER_DATA_OFFSET = 32;    // offset to data in raw
-
-  if (!layout_ok) {
-    cerr << "The DWARF data does not describe the OSDOp layout; regenerate it "
-            "with -j against a build with debug symbols" << endl;
-    radostrace_bpf__destroy(skel);
-    return 1;
-  }
-
-  clog << "Ceph struct offsets from DWARF:" << endl;
-  clog << "  CEPH_OSD_OP_SIZE: " << skel->rodata->CEPH_OSD_OP_SIZE << endl;
-  clog << "  CEPH_OSD_OP_EXTENT_OFFSET_OFFSET: " << skel->rodata->CEPH_OSD_OP_EXTENT_OFFSET_OFFSET << endl;
-  clog << "  CEPH_OSD_OP_EXTENT_LENGTH_OFFSET: " << skel->rodata->CEPH_OSD_OP_EXTENT_LENGTH_OFFSET << endl;
-  clog << "  CEPH_OSD_OP_CLS_CLASS_OFFSET: " << skel->rodata->CEPH_OSD_OP_CLS_CLASS_OFFSET << endl;
-  clog << "  CEPH_OSD_OP_CLS_METHOD_OFFSET: " << skel->rodata->CEPH_OSD_OP_CLS_METHOD_OFFSET << endl;
-  clog << "  CEPH_OSD_OP_BUFFER_HEAD_OFFSET: " << skel->rodata->CEPH_OSD_OP_BUFFER_HEAD_OFFSET << endl;
-
-  // Collapse each probed varpath to a single load-time offset.  All the
-  // op-rooted chains are offset-only; only this->monc->global_id has an
-  // intermediate pointer.  Member offsets are struct properties shared by
-  // both probes, so they come from the _send_op list; the two probe sites
-  // contribute their own root registers.  Take the VarFields from whichever
-  // library carries the DWARF info -- in squid the symbol is duplicated
-  // across all three with identical layouts, in tentacle only
-  // libceph-common has it.
   std::vector<std::string> rados_lib_paths = {
       librados_path, librbd_path, libceph_common_path};
   {
-    const std::vector<VarField> *send_vfs = nullptr;
-    const std::vector<VarField> *fin_vfs = nullptr;
-    for (const auto &p : rados_lib_paths) {
-      auto &f2vf = dwarfparser.mod_func2vf[get_basename(p)];
-      auto its = f2vf.find("Objecter::_send_op");
-      auto itf = f2vf.find("Objecter::_finish_op");
-      if (its != f2vf.end() && its->second.size() == 12 &&
-          itf != f2vf.end() && itf->second.size() >= 2) {
-        send_vfs = &its->second;
-        fin_vfs = &itf->second;
-        break;
-      }
-    }
-    if (!send_vfs) {
-      cerr << "DWARF data lacks the Objecter::_send_op/_finish_op variables; "
-              "regenerate it with -j against a build with debug symbols" << endl;
+    RadosRodataOffsets rados_off;
+    std::string err;
+    if (!radostrace_extract_offsets(dwarfparser, rados_lib_paths, rados_off,
+                                    &err)) {
+      cerr << err << "; regenerate DWARF with -j against a build with debug symbols"
+           << endl;
       radostrace_bpf__destroy(skel);
       return 1;
     }
-    // vf.fields[0] stands for the variable itself; the walk consumes
-    // fields[1..].  A chain is collapsible when the root is in a register
-    // and no member level needs a dereference.
-    auto flat_off = [](const VarField &vf, long long &off) -> bool {
-      if (vf.varloc.stack) return false;
-      off = 0;
-      for (size_t i = 1; i < vf.fields.size(); ++i) {
-        if (vf.fields[i].pointer && i >= 2) return false;
-        off += vf.fields[i].offset;
-      }
-      return true;
-    };
-    long long off[12];
-    bool ok = true;
-    for (int i = 0; i < 12; ++i) {
-      if (i == 1) continue; // global_id handled below
-      ok = ok && flat_off((*send_vfs)[i], off[i]);
-    }
-    // this->monc->global_id: fields[1] = monc member, fields[2] = deref +
-    // global_id offset
-    const VarField &gid = (*send_vfs)[1];
-    ok = ok && !gid.varloc.stack && gid.fields.size() == 3 &&
-         gid.fields[2].pointer;
-    for (int i = 2; i < 12 && ok; ++i)
-      ok = ok && (*send_vfs)[i].varloc.reg == (*send_vfs)[0].varloc.reg;
-    // finish side: tid must collapse to the same member offset
-    long long fin_tid_off = -1;
-    const VarField &fgid = (*fin_vfs)[1];
-    ok = ok && flat_off((*fin_vfs)[0], fin_tid_off) && fin_tid_off == off[0];
-    ok = ok && !fgid.varloc.stack && fgid.fields.size() == 3 &&
-         fgid.fields[2].pointer && fgid.fields[1].offset == gid.fields[1].offset;
-    if (!ok) {
-      cerr << "Objecter probe variable layout is not offset-collapsible "
-              "with this build's DWARF; cannot continue" << endl;
-      radostrace_bpf__destroy(skel);
-      return 1;
-    }
-    skel->rodata->SEND_OP_REG = (*send_vfs)[0].varloc.reg;
-    skel->rodata->SEND_THIS_REG = gid.varloc.reg;
-    skel->rodata->FIN_OP_REG = (*fin_vfs)[0].varloc.reg;
-    skel->rodata->FIN_THIS_REG = fgid.varloc.reg;
-    skel->rodata->OFF_TID = off[0];
-    skel->rodata->OFF_MONC = gid.fields[1].offset;
-    skel->rodata->OFF_GLOBAL_ID = gid.fields[2].offset;
-    skel->rodata->OFF_TARGET_OSD = off[2];
-    skel->rodata->OFF_NAME_LEN = off[3];
-    skel->rodata->OFF_NAME_PTR = off[4];
-    skel->rodata->OFF_FLAGS = off[5];
-    skel->rodata->OFF_POOL = off[6];
-    skel->rodata->OFF_SEED = off[7];
-    skel->rodata->OFF_ACTING_START = off[8];
-    skel->rodata->OFF_ACTING_FINISH = off[9];
-    skel->rodata->OFF_OPS_START = off[10];
-    skel->rodata->OFF_OPS_SIZE = off[11];
+    radostrace_apply_rodata(skel->rodata, rados_off);
+    clog << "Ceph struct offsets from DWARF:" << endl;
+    clog << "  CEPH_OSD_OP_SIZE: " << skel->rodata->CEPH_OSD_OP_SIZE << endl;
+    clog << "  CEPH_OSD_OP_EXTENT_OFFSET_OFFSET: " << skel->rodata->CEPH_OSD_OP_EXTENT_OFFSET_OFFSET << endl;
+    clog << "  CEPH_OSD_OP_EXTENT_LENGTH_OFFSET: " << skel->rodata->CEPH_OSD_OP_EXTENT_LENGTH_OFFSET << endl;
+    clog << "  CEPH_OSD_OP_CLS_CLASS_OFFSET: " << skel->rodata->CEPH_OSD_OP_CLS_CLASS_OFFSET << endl;
+    clog << "  CEPH_OSD_OP_CLS_METHOD_OFFSET: " << skel->rodata->CEPH_OSD_OP_CLS_METHOD_OFFSET << endl;
+    clog << "  CEPH_OSD_OP_BUFFER_HEAD_OFFSET: " << skel->rodata->CEPH_OSD_OP_BUFFER_HEAD_OFFSET << endl;
     clog << "Collapsed varpaths: send op reg " << skel->rodata->SEND_OP_REG
          << ", finish op reg " << skel->rodata->FIN_OP_REG
-         << ", tid+" << off[0] << " osd+" << off[2] << endl;
+         << ", tid+" << skel->rodata->OFF_TID << " osd+" << skel->rodata->OFF_TARGET_OSD << endl;
   }
 
   /* Now load the BPF program with the configured globals */

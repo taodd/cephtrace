@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# This test is meant to be run after building osdtrace and radostrace.
+# This test is meant to be run after building osdtrace, radostrace, and rgwtrace.
 # This generates new dwarf files and compares to the respective
 # reference dwarf files in the repository.
 # This version is for CentOS Stream.
@@ -17,7 +17,7 @@ chmod +x cephadm
 # unrelated EPEL runtime dependency splits (e.g. thrift vs thrift0.25) break
 # dnf's full runtime closure, since DWARF comparison only reads ELF/debuginfo
 # files and RPM metadata.
-CEPH_PKGS="ceph-osd ceph-osd-debuginfo ceph-common ceph-common-debuginfo librados2 librbd1 librados2-debuginfo librbd1-debuginfo ceph-debuginfo"
+CEPH_PKGS="ceph-osd ceph-osd-debuginfo ceph-common ceph-common-debuginfo librados2 librbd1 librados2-debuginfo librbd1-debuginfo ceph-radosgw ceph-radosgw-debuginfo ceph-debuginfo"
 if ! dnf install -y $CEPH_PKGS; then
     dnf download --destdir=/tmp/ceph-rpms $CEPH_PKGS
     rpm -ivh --nodeps /tmp/ceph-rpms/*.rpm
@@ -42,5 +42,13 @@ rados_new_dwarf="generated-rados-dwarf.json"
 rados_ref_file="./files/centos-stream/radostrace/rados-${matching_ref_version}_dwarf.json"
 ./tests/compare_dwarf_json.py $rados_ref_file $rados_new_dwarf
 echo "radostrace dwarf json comparison passed!"
+
+# Test rgwtrace dwarf json generation
+echo "Testing rgwtrace dwarf json generation..."
+rgw_new_dwarf="generated-rgw-dwarf.json"
+./rgwtrace -j $rgw_new_dwarf
+rgw_ref_file="./files/centos-stream/rgwtrace/rgw-${matching_ref_version}_dwarf.json"
+./tests/compare_dwarf_json.py $rgw_ref_file $rgw_new_dwarf
+echo "rgwtrace dwarf json comparison passed!"
 
 echo "All dwarf json comparisons passed successfully!"

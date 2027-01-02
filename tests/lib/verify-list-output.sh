@@ -391,3 +391,88 @@ _verify_radostrace_list_microceph_impl() {
     info "✓ radostrace --list (microceph) verified"
     return 0
 }
+
+# Emit rgwtrace --list data rows, one per line:
+#   pid|container|traceable|version
+_rgwtrace_list_rows() {
+    "$1" --list 2>/dev/null | awk '
+        $1 ~ /^[0-9]+$/ && NF >= 4 {
+            print $1 "|" $2 "|" $3 "|" $4
+        }'
+}
+
+# verify_rgwtrace_list <binary> <expected_major> <expected_count>
+#
+# Asserts that rgwtrace --list enumerates every live containerized radosgw
+# process once with Container=yes, Traceable=yes, and version matching
+# expected_major.
+verify_rgwtrace_list() {
+    local _xtrace=0
+    case $- in *x*) _xtrace=1; set +x;; esac
+    _verify_rgwtrace_list_impl "$@"
+    local rc=$?
+    (( _xtrace == 1 )) && set -x
+    return $rc
+}
+
+_verify_rgwtrace_list_impl() {
+    local binary=$1 expected_major=$2 expected_count=$3
+    local total=0 fail=0
+    local pid container traceable version
+    local -A seen_pid
+
+    while IFS='|' read -r pid container traceable version; do
+        [ -z "$pid" ] && continue
+        total=$((total + 1))
+
+        if [ -n "${seen_pid[$pid]:-}" ]; then
+            err "rgwtrace --list: PID $pid listed more than once"
+            fail=1
+        fi
+        seen_pid[$pid]=1
+
+        if ! kill -0 "$pid" 2>/dev/null; then
+            err "rgwtrace --list: PID $pid is not a live process"
+            fail=1
+        fi
+        if [ "$container" != "yes" ]; then
+            err "rgwtrace --list: pid $pid Container=$container, expected yes"
+            fail=1
+        fi
+        if [ "$traceable" = "unknown" ]; then
+            err "rgwtrace --list: pid $pid Traceable=unknown"
+            fail=1
+        fi
+        if [ "${REQUIRE_EMBEDDED:-0}" = "1" ] && [ "$traceable" != "yes" ]; then
+            err "rgwtrace --list: pid $pid Traceable=$traceable, expected yes (REQUIRE_EMBEDDED=1)"
+            fail=1
+        fi
+        if [ "$traceable" = "yes" ] && \
+           [ "$(_version_major "$version")" != "$expected_major" ]; then
+            err "rgwtrace --list: pid $pid version '$version' major != $expected_major"
+            fail=1
+        fi
+    done < <(_rgwtrace_list_rows "$binary")
+
+    info "rgwtrace --list: total=$total expected=$expected_count"
+
+    if [ "$total" -ne "$expected_count" ]; then
+        err "rgwtrace --list: $total rows, expected $expected_count"
+        fail=1
+    fi
+
+    local live
+    for live in $(pgrep -x radosgw 2>/dev/null); do
+        if [ -z "${seen_pid[$live]:-}" ]; then
+            err "rgwtrace --list: live radosgw PID $live not listed"
+            fail=1
+        fi
+    done
+
+    if [ "$fail" -ne 0 ]; then
+        "$binary" --list 2>&1 || true
+        return 1
+    fi
+    info "✓ rgwtrace --list verified"
+    return 0
+}

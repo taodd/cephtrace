@@ -121,6 +121,9 @@ jobs:
             mkdir -p trace-logs
             for f in /tmp/osdtrace-cephadm-${{ matrix.release }}.log \
                      /tmp/radostrace-cephadm-${{ matrix.release }}.log \
+                     /tmp/rgwtrace-cephadm-${{ matrix.release }}.log \
+                     /tmp/rgwtrace-bg-cephadm-${{ matrix.release }}.log \
+                     /tmp/rgwtrace-cephadm-${{ matrix.release }}.csv \
                      /tmp/s3-workload-${{ matrix.release }}.log; do
                 [ -e "$f" ] && sudo cp "$f" trace-logs/ || true
             done
@@ -177,7 +180,7 @@ jobs:
         run: git config --global --add safe.directory /__w/cephtrace/cephtrace
 
       - name: Run Makefile build
-        run: make -j radostrace osdtrace
+        run: make -j radostrace osdtrace rgwtrace
 
       - name: Run C++ unit tests
         run: make test
@@ -208,7 +211,7 @@ jobs:
         run: git config --global --add safe.directory /__w/cephtrace/cephtrace
 
       - name: Run Makefile build
-        run: make -j radostrace osdtrace
+        run: make -j radostrace osdtrace rgwtrace
 
       - name: Run C++ unit tests
         run: make test

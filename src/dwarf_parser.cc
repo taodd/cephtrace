@@ -361,8 +361,6 @@ int DwarfParser::iterate_types_in_cu(mod_cu_type_cache_t & mcu, Dwarf_Die *cu_di
          dwarf_tag(cu_die) == DW_TAG_type_unit ||
          dwarf_tag(cu_die) == DW_TAG_partial_unit);
 
-  if (dwarf_tag(cu_die) == DW_TAG_partial_unit) return DWARF_CB_OK;
-
   cu_type_cache_t &v = mcu[cu_die->addr];
   // TODO inner types process
   // bool has_inner_types = dwarf_srclang(cu_die) == DW_LANG_C_plus_plus;
@@ -417,8 +415,8 @@ void DwarfParser::traverse_module(Dwfl_Module *mod, Dwarf *dw, bool want_type) {
     die = dwarf_offdie(dw, off + cuhl, &die_mem);
     string cu_name = dwarf_diename(die) ?: "<unknown>";
     //cout << "preprocess_module cu name " << cu_name << endl;
-    /* Skip partial units. */
-    if (dwarf_tag(die) == DW_TAG_compile_unit) {
+    int tag = dwarf_tag(die);
+    if (tag == DW_TAG_compile_unit || tag == DW_TAG_partial_unit) {
       iterate_types_in_cu(mcu, die);
     }
     off = noff;
@@ -437,6 +435,11 @@ void DwarfParser::traverse_module(Dwfl_Module *mod, Dwarf *dw, bool want_type) {
       die = dwarf_offdie_types(dw, off + cuhl, &die_mem);
       if (dwarf_tag(die) == DW_TAG_type_unit) iterate_types_in_cu(mcu, die);
       off = noff;
+    }
+
+    Dwarf *alt = dwarf_getalt(dw);
+    if (alt != NULL && alt != dw) {
+      traverse_module(mod, alt, false);
     }
   }
 }
@@ -692,9 +695,7 @@ bool DwarfParser::find_prologue(Dwarf_Die *func, Dwarf_Addr &pc) {
 }
 
 void DwarfParser::dwarf_die_type(Dwarf_Die *die, Dwarf_Die *typedie_mem) {
-  Dwarf_Attribute attr_mem, *attr;
-  attr = dwarf_attr_integrate(die, DW_AT_type, &attr_mem);
-  Dwarf_Die *tmpdie = dwarf_formref_die(attr, typedie_mem);
+  Dwarf_Die *tmpdie = dwarf_attr_die(die, DW_AT_type, typedie_mem);
   if (tmpdie != NULL && dwarf_tag(tmpdie) == DW_TAG_unspecified_type) {
     cout << "detects unspecified type" << endl;
   } else if (tmpdie == NULL) {
@@ -932,15 +933,19 @@ static int handle_function(Dwarf_Die *die, void *data) {
   assert(data != NULL);
   DwarfParser *dp = (DwarfParser *)data;
   const char *funcname = dwarf_diename(die);
+  if (funcname == NULL) return 0;
   if (!dp->filter_func(funcname)) return 0;
   Dwarf_Die func_abstract = *die;
-  // in case of compiler's lto optimization, need to find the abstract function die 
-  // in the source code module
-  if (dwarf_hasattr(die, DW_AT_abstract_origin)) {
+  // in case of compiler's lto optimization, follow abstract_origin chain
+  // (e.g. LTO clone -> C2/D2 -> base ctor/dtor) to reach the specification.
+  for (int hop = 0;
+       hop < 8 && dwarf_hasattr(&func_abstract, DW_AT_abstract_origin);
+       ++hop) {
     Dwarf_Attribute attr_mem;
     Dwarf_Attribute *tmpattr =
-        dwarf_attr_integrate(die, DW_AT_abstract_origin, &attr_mem);
-    dwarf_formref_die(tmpattr, &func_abstract);
+        dwarf_attr(&func_abstract, DW_AT_abstract_origin, &attr_mem);
+    if (tmpattr == NULL || dwarf_formref_die(tmpattr, &func_abstract) == NULL)
+      break;
   }
 
   Dwarf_Die func_spec = func_abstract;
@@ -957,9 +962,10 @@ static int handle_function(Dwarf_Die *die, void *data) {
 
   if (nscopes > 1) {
     string scopename = special_inlined_function_scope(funcname);
-    if (dwarf_tag(&scopes[1]) == DW_TAG_class_type || 
+    if (dwarf_tag(&scopes[1]) == DW_TAG_class_type ||
                     dwarf_tag(&scopes[1]) == DW_TAG_structure_type) {
-      scopename = dwarf_diename(&scopes[1]);
+      const char *sname = dwarf_diename(&scopes[1]);
+      if (sname != NULL) scopename = sname;
     }
     if (!scopename.empty()) {
       fullname = scopename + "::" + fullname;
@@ -977,7 +983,23 @@ static int handle_function(Dwarf_Die *die, void *data) {
      // Refer to elfutils/tests: we can iterate all inlined instances via below function
      // dwarf_func_inline_instances(die, &handle_instance, NULL);
      return 0;
-  } 
+  }
+
+  // Skip Itanium C++ ABI deleting destructor (D0Ev) so destructor probes bind
+  // deterministically to the complete/base object destructor (D1/D2).
+  if (funcname[0] == '~') {
+    Dwarf_Attribute lattr;
+    if (dwarf_attr_integrate(die, DW_AT_linkage_name, &lattr) != NULL ||
+        dwarf_attr_integrate(die, DW_AT_MIPS_linkage_name, &lattr) != NULL) {
+      const char *lname = dwarf_formstring(&lattr);
+      if (lname != NULL) {
+        size_t llen = strlen(lname);
+        if (llen >= 4 && strcmp(lname + llen - 4, "D0Ev") == 0) {
+          return 0;
+        }
+      }
+    }
+  }
   
   if (dwarf_getattrs(die, handle_attr, NULL, 0) != 1) {
     cerr << "dwarf_getattrs failed" << endl;
@@ -989,12 +1011,19 @@ static int handle_function(Dwarf_Die *die, void *data) {
     // LTO optimization will not generate the low_pc/high_pc/rangs for the abstract function
     return 0;
   }
+  const auto &arr = dp->probes[fullname];
+  for (int i = 0; i < (int)arr.size(); ++i) {
+    Dwarf_Die param_die;
+    if (!dp->find_param(die, arr[i][0], param_die)) {
+      return 0;
+    }
+  }
+
   auto &func2pc = dp->mod_func2pc[dp->cur_mod_name];
   func2pc[fullname] = pc;
 
   auto &func2vf = dp->mod_func2vf[dp->cur_mod_name];
   auto &vf = func2vf[fullname];
-  auto arr = dp->probes[fullname];
   vf.resize(arr.size());
 
   for (int i = 0; i < (int)arr.size(); ++i) {
@@ -1556,6 +1585,9 @@ static const EmbeddedVersion* find_embedded_match(
     } else if (trace_type == "radostrace") {
         versions = EMBEDDED_RADOSTRACE_VERSIONS;
         count = EMBEDDED_RADOSTRACE_COUNT;
+    } else if (trace_type == "rgwtrace") {
+        versions = EMBEDDED_RGWTRACE_VERSIONS;
+        count = EMBEDDED_RGWTRACE_COUNT;
     } else {
         return nullptr;
     }
@@ -1699,6 +1731,9 @@ void DwarfParser::list_embedded_versions(const std::string& trace_type) {
     } else if (trace_type == "radostrace") {
         versions = EMBEDDED_RADOSTRACE_VERSIONS;
         count = EMBEDDED_RADOSTRACE_COUNT;
+    } else if (trace_type == "rgwtrace") {
+        versions = EMBEDDED_RGWTRACE_VERSIONS;
+        count = EMBEDDED_RGWTRACE_COUNT;
     } else {
         std::cerr << "Unknown trace type: " << trace_type << std::endl;
         return;

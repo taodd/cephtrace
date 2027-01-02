@@ -1,7 +1,9 @@
 usr/bin/kfstrace
 usr/bin/osdtrace
 usr/bin/radostrace
+usr/bin/rgwtrace
 usr/share/man/man8/kfstrace.8.gz
 usr/share/man/man8/osdtrace.8.gz
 usr/share/man/man8/radostrace.8.gz
+usr/share/man/man8/rgwtrace.8.gz
 

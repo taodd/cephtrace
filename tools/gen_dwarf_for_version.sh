@@ -6,7 +6,7 @@
 #   gen_dwarf_for_version.sh <distro> <tools> <version> <pkgver>
 #
 #   distro:  centos-stream     (only one supported in Phase 1)
-#   tools:   comma-separated, subset of {osdtrace,radostrace}
+#   tools:   comma-separated, subset of {osdtrace,radostrace,rgwtrace}
 #   version: e.g. 17.2.4                  -- the upstream RPM version
 #   pkgver:  e.g. 2:17.2.4-0.el9          -- recorded in JSON "version" field
 #
@@ -123,61 +123,103 @@ gpgcheck=0
 enabled=1
 EOF
 
-podman exec -u root "$CTR" dnf install -y --enablerepo="$BUILD_REPO" \
-    ceph-osd ceph-common librbd1 librados2 \
-    ceph-osd-debuginfo ceph-common-debuginfo \
-    librbd1-debuginfo librados2-debuginfo \
-    ceph-debuginfo ceph-debugsource >/dev/null
+NEED_OSD=0
+NEED_RGW=0
+MAKE_TARGETS=()
+for tool in ${TOOLS//,/ }; do
+    case "$tool" in
+        osdtrace|radostrace)
+            NEED_OSD=1
+            MAKE_TARGETS+=("$tool")
+            ;;
+        rgwtrace)
+            NEED_RGW=1
+            MAKE_TARGETS+=("$tool")
+            ;;
+        *)
+            echo "ERROR: unknown tool $tool" >&2
+            exit 2
+            ;;
+    esac
+done
 
-echo "==> building cephtrace inside the container"
+CEPH_PKGS=(ceph-debuginfo ceph-debugsource)
+if [ "$NEED_OSD" = 1 ]; then
+    CEPH_PKGS+=(
+        ceph-osd ceph-common librbd1 librados2
+        ceph-osd-debuginfo ceph-common-debuginfo
+        librbd1-debuginfo librados2-debuginfo
+    )
+fi
+if [ "$NEED_RGW" = 1 ]; then
+    CEPH_PKGS+=(ceph-radosgw ceph-radosgw-debuginfo)
+fi
+
+if ! podman exec -u root "$CTR" dnf install -y --enablerepo="$BUILD_REPO" \
+    "${CEPH_PKGS[@]}" >/dev/null; then
+    echo "    dnf install failed; falling back to dnf download + rpm -ivh --nodeps"
+    podman exec -u root "$CTR" dnf install -y dnf-plugins-core >/dev/null
+    podman exec -u root "$CTR" bash -ec "
+        rm -rf /tmp/ceph-rpms
+        dnf download --enablerepo='$BUILD_REPO' --destdir=/tmp/ceph-rpms ${CEPH_PKGS[*]} >/dev/null
+        rpm -ivh --nodeps --replacepkgs /tmp/ceph-rpms/*.rpm >/dev/null
+        rm -rf /tmp/ceph-rpms
+    "
+fi
+
+echo "==> building cephtrace inside the container (${MAKE_TARGETS[*]})"
 
 # Always start from a clean .output so the previous host build's libbpf.a
 # (compiled against a newer glibc, with __isoc23_strtoull etc.) doesn't
 # pollute the el9 link.  This is the same trap we hit during the manual
 # 17.2.8 / 17.2.9 prep work for PR #106.
-podman exec --workdir=/workspace "$CTR" bash -ec '
+podman exec --workdir=/workspace "$CTR" bash -ec "
     rm -rf .output
-    make -j"$(nproc)" osdtrace radostrace >/dev/null
-'
+    make -j\"\$(nproc)\" ${MAKE_TARGETS[*]} >/dev/null
+"
 
-echo "==> starting holder process (gdb starti on ceph-osd --version)"
+OSD_PID=""
+if [ "$NEED_OSD" = 1 ]; then
+    echo "==> starting holder process (gdb starti on ceph-osd --version)"
 
-# starti starts ceph-osd, ld.so loads shared libraries, control transfers
-# to the entry point (_start), gdb stops the inferior there.  None of
-# ceph-osd's own initialisers run, so the process is harmless to hold
-# indefinitely.  The trailing `shell` command keeps gdb attached.
-podman exec "$CTR" bash -ec '
-    rm -f /tmp/osd_holder.pid /tmp/gdb.pid
-    nohup gdb -nx -batch-silent \
-        -ex "set follow-fork-mode parent" \
-        -ex "set pagination off" \
-        -ex "starti" \
-        -ex "shell echo \$\$ > /tmp/osd_holder.pid; while true; do sleep 60; done" \
-        --args /usr/bin/ceph-osd --version >/tmp/gdb.log 2>&1 &
-    echo $! > /tmp/gdb.pid
-    # osd_holder.pid is written by the gdb shell command, which only runs
-    # after starti -- its presence signals ceph-osd is stopped at its entry
-    # point and ready to be inspected.
-    for i in $(seq 1 60); do
-        [ -s /tmp/osd_holder.pid ] && break
-        sleep 0.5
-    done
-'
+    # starti starts ceph-osd, ld.so loads shared libraries, control transfers
+    # to the entry point (_start), gdb stops the inferior there.  None of
+    # ceph-osd's own initialisers run, so the process is harmless to hold
+    # indefinitely.  The trailing `shell` command keeps gdb attached.
+    podman exec "$CTR" bash -ec '
+        rm -f /tmp/osd_holder.pid /tmp/gdb.pid
+        nohup gdb -nx -batch-silent \
+            -ex "set follow-fork-mode parent" \
+            -ex "set pagination off" \
+            -ex "starti" \
+            -ex "shell echo \$\$ > /tmp/osd_holder.pid; while true; do sleep 60; done" \
+            --args /usr/bin/ceph-osd --version >/tmp/gdb.log 2>&1 &
+        echo $! > /tmp/gdb.pid
+        # osd_holder.pid is written by the gdb shell command, which only runs
+        # after starti -- its presence signals ceph-osd is stopped at its entry
+        # point and ready to be inspected.
+        for i in $(seq 1 60); do
+            [ -s /tmp/osd_holder.pid ] && break
+            sleep 0.5
+        done
+    '
 
-# ceph-osd (the gdb inferior) and the keep-alive shell command are *both*
-# children of gdb, so locate ceph-osd via the gdb PID -- not via the holder
-# shell's PID, which would only match that shell's own children.
-OSD_PID=$(podman exec "$CTR" bash -ec '
-    GDB=$(cat /tmp/gdb.pid 2>/dev/null || true)
-    [ -n "$GDB" ] || { echo "gdb did not start" >&2; cat /tmp/gdb.log >&2; exit 1; }
-    OSD=$(pgrep -P "$GDB" -x ceph-osd || true)
-    [ -n "$OSD" ] || { echo "ceph-osd subprocess not found" >&2; ps -ef >&2; exit 1; }
-    echo "$OSD"
-')
+    # ceph-osd (the gdb inferior) and the keep-alive shell command are *both*
+    # children of gdb, so locate ceph-osd via the gdb PID -- not via the holder
+    # shell's PID, which would only match that shell's own children.
+    OSD_PID=$(podman exec "$CTR" bash -ec '
+        GDB=$(cat /tmp/gdb.pid 2>/dev/null || true)
+        [ -n "$GDB" ] || { echo "gdb did not start" >&2; cat /tmp/gdb.log >&2; exit 1; }
+        OSD=$(pgrep -P "$GDB" -x ceph-osd || true)
+        [ -n "$OSD" ] || { echo "ceph-osd subprocess not found" >&2; ps -ef >&2; exit 1; }
+        echo "$OSD"
+    ')
 
-echo "    ceph-osd holder PID: $OSD_PID"
+    echo "    ceph-osd holder PID: $OSD_PID"
+fi
 
 for tool in ${TOOLS//,/ }; do
+    pid_args=(-p "$OSD_PID")
     case "$tool" in
         osdtrace)
             out="files/centos-stream/osdtrace/osd-${PKGVER}_dwarf.json"
@@ -191,14 +233,19 @@ for tool in ${TOOLS//,/ }; do
             # namespace, which the dnf install above guarantees.
             out="files/centos-stream/radostrace/rados-${PKGVER}_dwarf.json"
             ;;
+        rgwtrace)
+            out="files/centos-stream/rgwtrace/rgw-${PKGVER}_dwarf.json"
+            pid_args=()
+            ;;
         *)
             echo "ERROR: unknown tool $tool" >&2
             exit 2
             ;;
     esac
+    mkdir -p "$(dirname "$REPO_ROOT/$out")"
     echo "==> generating ${tool} JSON -> ${out}"
     podman exec --workdir=/workspace "$CTR" \
-        ./"$tool" -j "$out" -p "$OSD_PID" >/tmp/${tool}-${VERSION}.log 2>&1 || {
+        ./"$tool" -j "$out" "${pid_args[@]}" >/tmp/${tool}-${VERSION}.log 2>&1 || {
             echo "ERROR: ${tool} -j failed; last 20 lines of /tmp/${tool}-${VERSION}.log:" >&2
             tail -20 /tmp/${tool}-${VERSION}.log >&2 || true
             exit 1

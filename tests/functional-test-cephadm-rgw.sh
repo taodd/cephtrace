@@ -5,13 +5,14 @@
 # RGW, and trace BOTH:
 #   - the radosgw daemon with radostrace      (librados client path)
 #   - one ceph-osd daemon with osdtrace       (server-side OSD path)
-# simultaneously, then validate that both produce expected trace output.
+#   - the radosgw daemon with rgwtrace        (RGW stages + bg, Squid+)
+# simultaneously, then validate that they produce expected trace output.
 #
 # Usage:
 #   sudo ./tests/functional-test-cephadm-rgw.sh <release>
 #       release ∈ { quincy | reef | squid | tentacle | umbrella }
 #
-# Expects $PROJECT_ROOT/osdtrace and $PROJECT_ROOT/radostrace to be built.
+# Expects $PROJECT_ROOT/osdtrace, radostrace, and rgwtrace to be built.
 
 set -e
 set -x
@@ -32,6 +33,9 @@ source "$SCRIPT_DIR/lib/verify-list-output.sh"
 
 OSDTRACE_LOG="/tmp/osdtrace-cephadm-${CEPH_RELEASE}.log"
 RADOSTRACE_LOG="/tmp/radostrace-cephadm-${CEPH_RELEASE}.log"
+RGWTRACE_LOG="/tmp/rgwtrace-cephadm-${CEPH_RELEASE}.log"
+RGWTRACE_BG_LOG="/tmp/rgwtrace-bg-cephadm-${CEPH_RELEASE}.log"
+RGWTRACE_CSV="/tmp/rgwtrace-cephadm-${CEPH_RELEASE}.csv"
 WORKLOAD_LOG="/tmp/s3-workload-${CEPH_RELEASE}.log"
 S3CFG="/root/.s3cfg-cephadm-test"
 LIST_KEYRING="/tmp/list-test-${CEPH_RELEASE}.keyring"
@@ -52,6 +56,7 @@ cleanup() {
     info "=== Cleanup ==="
     pkill -f "$PROJECT_ROOT/osdtrace" 2>/dev/null || true
     pkill -f "$PROJECT_ROOT/radostrace" 2>/dev/null || true
+    pkill -f "$PROJECT_ROOT/rgwtrace" 2>/dev/null || true
     pkill -f "s3cmd" 2>/dev/null || true
     pkill -f "rados bench" 2>/dev/null || true
     if [[ -e "$OSDTRACE_LOG" ]]; then
@@ -61,6 +66,14 @@ cleanup() {
     if [[ -e "$RADOSTRACE_LOG" ]]; then
         info "--- radostrace tail (last 50 lines) ---"
         tail -50 "$RADOSTRACE_LOG" || true
+    fi
+    if [[ -e "$RGWTRACE_LOG" ]]; then
+        info "--- rgwtrace tail (last 50 lines) ---"
+        tail -50 "$RGWTRACE_LOG" || true
+    fi
+    if [[ -e "$RGWTRACE_BG_LOG" ]]; then
+        info "--- rgwtrace -b tail (last 30 lines) ---"
+        tail -30 "$RGWTRACE_BG_LOG" || true
     fi
     if [[ -n "$FSID" ]]; then
         info "--- final ceph -s ---"
@@ -77,10 +90,12 @@ cleanup() {
     # remaining cost is a few MB of log on the runner's tmpfs.  Also keep
     # them when KEEP_CLUSTER=1 (developer is iterating locally).
     if [[ $rc -eq 0 && "${KEEP_CLUSTER:-0}" -ne 1 ]]; then
-        rm -f "$S3CFG" "$LIST_KEYRING" "$OSDTRACE_LOG" "$RADOSTRACE_LOG" "$WORKLOAD_LOG" 2>/dev/null || true
+        rm -f "$S3CFG" "$LIST_KEYRING" "$OSDTRACE_LOG" "$RADOSTRACE_LOG" \
+              "$RGWTRACE_LOG" "$RGWTRACE_BG_LOG" "$RGWTRACE_CSV" "$WORKLOAD_LOG" \
+              /tmp/rgw-lc-test.xml /tmp/rgw-gc-big.bin 2>/dev/null || true
     else
-        rm -f "$LIST_KEYRING" 2>/dev/null || true
-        info "Preserving trace logs at $OSDTRACE_LOG / $RADOSTRACE_LOG (exit=$rc)"
+        rm -f "$LIST_KEYRING" /tmp/rgw-lc-test.xml /tmp/rgw-gc-big.bin 2>/dev/null || true
+        info "Preserving trace logs at $OSDTRACE_LOG / $RADOSTRACE_LOG / $RGWTRACE_LOG (exit=$rc)"
     fi
     info "cleanup done"
 }
@@ -89,6 +104,20 @@ trap cleanup EXIT
 [ "$EUID" -eq 0 ] || { err "must run as root"; exit 1; }
 [ -x "$PROJECT_ROOT/osdtrace" ]   || { err "osdtrace not built (run 'make all' first)"; exit 1; }
 [ -x "$PROJECT_ROOT/radostrace" ] || { err "radostrace not built (run 'make all' first)"; exit 1; }
+[ -x "$PROJECT_ROOT/rgwtrace" ]   || { err "rgwtrace not built (run 'make all' first)"; exit 1; }
+
+# Map either a release name (quincy/reef/squid/tentacle/umbrella) or a bare
+# version number (e.g. "20.2.2" from the embedded-DWARF refresh bot) to the
+# expected Ceph major version.
+case "$CEPH_RELEASE" in
+    quincy)   EXPECTED_MAJOR=17 ;;
+    reef)     EXPECTED_MAJOR=18 ;;
+    squid)    EXPECTED_MAJOR=19 ;;
+    tentacle) EXPECTED_MAJOR=20 ;;
+    umbrella) EXPECTED_MAJOR=21 ;;
+    [0-9]*)   EXPECTED_MAJOR=$(_version_major "$CEPH_RELEASE") ;;
+    *) err "unknown release '$CEPH_RELEASE'"; exit 1 ;;
+esac
 
 
 ############################################################################
@@ -248,6 +277,19 @@ fi
 
 ############################################################################
 info "=== Step 7: deploy RGW (1 instance, port 8080) ==="
+if (( EXPECTED_MAJOR >= 19 )); then
+    # Use short background intervals so rgwtrace -B captures background
+    # activities reliably within the trace window.
+    cephadm shell --fsid "$FSID" -- bash -ec '
+        ceph config set global rgw_enable_usage_log true
+        ceph config set global rgw_usage_log_tick_interval 2
+        ceph config set global rgw_usage_log_flush_threshold 1
+        ceph config set global rgw_gc_processor_period 2
+        ceph config set global rgw_gc_obj_min_wait 1
+        ceph config set global rgw_lc_debug_interval 3
+        ceph config set global rgw_user_quota_bucket_sync_interval 3
+    ' >>"$WORKLOAD_LOG" 2>&1 || true
+fi
 if ! apply_rgw_service "$FSID" test 8080; then
     err "RGW deployment failed"
     exit 1
@@ -315,20 +357,6 @@ info "=== Step 10b: verify --list output over a multi-client host ==="
 # a native client (Container=no, version = the host package).
 apt-get install -y -q ceph-common
 
-# The argument is a release name from PR CI (quincy/reef/squid/tentacle) but a
-# bare version number from the embedded-DWARF refresh bot (e.g. "20.2.2", with
-# CEPH_IMAGE pinned).  Map either form to the expected Ceph major - the
-# containerized rows must all report a version of this major.
-case "$CEPH_RELEASE" in
-    quincy)   EXPECTED_MAJOR=17 ;;
-    reef)     EXPECTED_MAJOR=18 ;;
-    squid)    EXPECTED_MAJOR=19 ;;
-    tentacle) EXPECTED_MAJOR=20 ;;
-    umbrella) EXPECTED_MAJOR=21 ;;
-    [0-9]*)   EXPECTED_MAJOR=$(_version_major "$CEPH_RELEASE") ;;  # 20.2.2 -> 20
-    *) err "unknown release '$CEPH_RELEASE'"; exit 1 ;;
-esac
-
 cephadm shell --fsid "$FSID" -- ceph osd pool create list-test 8 >>"$WORKLOAD_LOG" 2>&1
 cephadm shell --fsid "$FSID" -- ceph osd pool application enable list-test rados >>"$WORKLOAD_LOG" 2>&1
 
@@ -362,6 +390,9 @@ info "native client: rados bench pid=$BENCH_PID, host librados2=$HOST_LIBRADOS_V
 verify_radostrace_list_multiclient "$PROJECT_ROOT/radostrace" \
     "$EXPECTED_MAJOR" "$BENCH_PID" "$HOST_LIBRADOS_VER"
 verify_osdtrace_list_multiosd "$PROJECT_ROOT/osdtrace" "$EXPECTED_MAJOR" 3
+if (( EXPECTED_MAJOR >= 19 )); then
+    verify_rgwtrace_list "$PROJECT_ROOT/rgwtrace" "$EXPECTED_MAJOR" 1
+fi
 
 kill "$BENCH_PID" 2>/dev/null || true
 wait "$BENCH_PID" 2>/dev/null || true
@@ -375,10 +406,14 @@ cephadm shell --fsid "$FSID" -- ceph osd pool rm list-test list-test \
 
 
 ############################################################################
-info "=== Step 11: start traces (osdtrace + radostrace in parallel) ==="
+info "=== Step 11: start traces (osdtrace + radostrace + rgwtrace in parallel) ==="
 # osdtrace prints full per-event row format by default.
 timeout "$TRACE_SECONDS" "$PROJECT_ROOT/osdtrace"   -p "$OSD_PID" >"$OSDTRACE_LOG"   2>&1 &
-timeout "$TRACE_SECONDS" "$PROJECT_ROOT/radostrace" -p "$RGW_PID"    >"$RADOSTRACE_LOG" 2>&1 &
+timeout "$TRACE_SECONDS" "$PROJECT_ROOT/radostrace" -p "$RGW_PID" >"$RADOSTRACE_LOG" 2>&1 &
+if (( EXPECTED_MAJOR >= 19 )); then
+    "$PROJECT_ROOT/rgwtrace" -B -p "$RGW_PID" -t "$TRACE_SECONDS" \
+        -o "$RGWTRACE_CSV" >"$RGWTRACE_LOG" 2>&1 &
+fi
 
 # Give each tool a few seconds to parse DWARF and attach uprobes before
 # we start hammering the cluster — otherwise the first ~3 s of workload
@@ -411,6 +446,33 @@ WL_PUT=$!
 ) &
 WL_GET=$!
 
+WL_AUX=""
+if (( EXPECTED_MAJOR >= 19 )); then
+    (
+        set +e
+        sleep 2
+        $S3 ls s3://testbucket >>"$WORKLOAD_LOG" 2>&1
+        $S3 info s3://testbucket/warmup-1 >>"$WORKLOAD_LOG" 2>&1
+        head -c 6291456 /dev/zero > /tmp/rgw-gc-big.bin
+        $S3 put --disable-multipart /tmp/rgw-gc-big.bin s3://testbucket/gc-big.bin >>"$WORKLOAD_LOG" 2>&1
+        $S3 del s3://testbucket/gc-big.bin >>"$WORKLOAD_LOG" 2>&1
+        rm -f /tmp/rgw-gc-big.bin
+        cat > /tmp/rgw-lc-test.xml <<'EOF'
+<LifecycleConfiguration>
+  <Rule>
+    <ID>expire-1d</ID>
+    <Prefix>lc-</Prefix>
+    <Status>Enabled</Status>
+    <Expiration><Days>1</Days></Expiration>
+  </Rule>
+</LifecycleConfiguration>
+EOF
+        $S3 setlifecycle /tmp/rgw-lc-test.xml s3://testbucket >>"$WORKLOAD_LOG" 2>&1
+        rm -f /tmp/rgw-lc-test.xml
+    ) &
+    WL_AUX=$!
+fi
+
 
 ############################################################################
 info "=== Step 13: wait for traces to finish (TRACE_SECONDS=${TRACE_SECONDS}) ==="
@@ -419,7 +481,7 @@ wait
 # Kill any still-running workload loops (they will have produced their
 # share by now, but a slow s3cmd on a constrained runner can outlast the
 # trace window).
-kill "$WL_PUT" "$WL_GET" 2>/dev/null || true
+kill "$WL_PUT" "$WL_GET" ${WL_AUX:+"$WL_AUX"} 2>/dev/null || true
 sleep 2
 
 
@@ -455,6 +517,9 @@ check_embedded_marker() {
 }
 check_embedded_marker osdtrace   "$OSDTRACE_LOG"
 check_embedded_marker radostrace "$RADOSTRACE_LOG"
+if (( EXPECTED_MAJOR >= 19 )); then
+    check_embedded_marker rgwtrace "$RGWTRACE_LOG"
+fi
 
 
 ############################################################################
@@ -488,6 +553,18 @@ info "=== Step 16: verify radostrace output ==="
 verify_radostrace_rgw_output \
     "$RADOSTRACE_LOG" "$MAX_OSD_ID" "$MIN_RGW_ROWS"
 
+if (( EXPECTED_MAJOR >= 19 )); then
+    ############################################################################
+    info "=== Step 17: verify rgwtrace output (-B and -b) ==="
+    if ! grep -q "Timeout occurred. Exiting." "$RGWTRACE_LOG"; then
+        err "rgwtrace did not exit cleanly on timeout"
+        exit 1
+    fi
+    verify_rgwtrace_output \
+        "$RGWTRACE_LOG" "$RGWTRACE_CSV" "$RGW_PID" "$MIN_RGW_ROWS"
+    "$PROJECT_ROOT/rgwtrace" -b -p "$RGW_PID" -t 4 >"$RGWTRACE_BG_LOG" 2>&1
+fi
+
 
 ############################################################################
 info "=== Test Summary (cephadm + $CEPH_RELEASE) ==="
@@ -496,4 +573,7 @@ info "✓ 3 OSDs deployed, 1 RGW serving on port 8080"
 info "✓ S3 workload (PUT + GET on testbucket) drove the cluster for ~${TRACE_SECONDS}s"
 info "✓ osdtrace traced OSD PID $OSD_PID; row-count + per-pool checks passed"
 info "✓ radostrace traced radosgw PID $RGW_PID; row-count + W/R diversity checks passed"
+if (( EXPECTED_MAJOR >= 19 )); then
+    info "✓ rgwtrace traced radosgw PID $RGW_PID (-B and -b); stage + background checks passed"
+fi
 exit 0

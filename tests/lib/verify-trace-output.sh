@@ -671,3 +671,173 @@ _verify_radostrace_rgw_output_impl() {
 
     info "✓ All radostrace output fields validated successfully"
 }
+
+# verify_rgwtrace_output <log> <csv> <rgw_pid> <min_fg_rows>
+#
+# Validates both console output (foreground rows + [bg] lines) and CSV output
+# produced by `rgwtrace -B -o <csv>`.
+verify_rgwtrace_output() {
+    local _xtrace=0
+    case $- in *x*) _xtrace=1; set +x;; esac
+
+    _verify_rgwtrace_output_impl "$@"
+    local rc=$?
+
+    (( _xtrace == 1 )) && set -x
+    return $rc
+}
+
+_verify_rgwtrace_output_impl() {
+    local log=$1
+    local csv=$2
+    local rgw_pid=$3
+    local min_fg_rows=$4
+
+    [ -r "$log" ] || { err "rgwtrace log not readable: $log"; return 1; }
+    [ -r "$csv" ] || { err "rgwtrace CSV not readable: $csv"; return 1; }
+
+    python3 - "$log" "$csv" "$rgw_pid" "$min_fg_rows" "$TRACE_MAX_LATENCY_US" <<'PY'
+import csv
+import re
+import sys
+
+log_path, csv_path, want_pid_s, min_fg_s, max_lat_s = sys.argv[1:6]
+want_pid = int(want_pid_s)
+min_fg = int(min_fg_s)
+max_lat = int(max_lat_s)
+
+valid_methods = {"GET", "PUT", "HEAD", "DELETE", "POST"}
+valid_bg = {"gc", "lc", "reshard", "objexp", "quota", "usage", "notify"}
+expected_header = [
+    "pid", "req", "method", "op", "status", "size",
+    "sched_us", "auth_us", "perm_us", "data_us", "exec_us",
+    "resp_us", "total_us", "bucket", "target",
+]
+bg_re = re.compile(
+    r"^\d{2}:\d{2}:\d{2}\.\d{3} \[bg:([a-z]+)\] (.+)$"
+)
+fg_re = re.compile(
+    r"^\d{2}:\d{2}:\d{2}\.\d{3} rgw pid (\d+) req (\d+) (\S+) (\S+) "
+    r"status (\d+) size (\d+) target (\S+) "
+    r"sched (\d+) auth (\d+) perm (\d+) data (\d+) exec (\d+) resp (\d+) total (\d+)(.*)$"
+)
+rados_re = re.compile(
+    r"^rados sent (\d{2}:\d{2}:\d{2}\.\d{3}) tid (\d+) pg (\d+\.[0-9a-fA-F]+) "
+    r"osd (-?\d+) acting (\[[0-9,]*\]) ([RW]) size (\d+) lat (\d+)"
+    r"(?: resends (\d+))? object (\S+) ops (\[.+\](?:\[\d+, \d+\])?)$"
+)
+kv_re = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
+
+def fail(msg):
+    sys.stderr.write(f"[FAIL] {msg}\n")
+    sys.exit(1)
+
+fg_count = 0
+fg_ops = set()
+rados_count = 0
+bg_count = 0
+bg_activities = set()
+
+with open(log_path, encoding="utf-8", errors="replace") as f:
+    for lineno, raw in enumerate(f, 1):
+        line = raw.strip()
+        if not line:
+            continue
+        m = bg_re.match(line)
+        if m:
+            activity, rest = m.groups()
+            if activity not in valid_bg:
+                fail(f"[bg:{activity}] line {lineno}: unknown activity '{activity}'")
+            kvs = dict(kv_re.findall(rest))
+            if "pid" not in kvs or int(kvs["pid"]) != want_pid:
+                fail(f"[bg:{activity}] line {lineno}: pid={kvs.get('pid')} != {want_pid}")
+            if "ret" in kvs and int(kvs["ret"]) != 0:
+                fail(f"[bg:{activity}] line {lineno}: ret={kvs['ret']} != 0 ({line})")
+            if "lat_us" in kvs and int(kvs["lat_us"]) > max_lat:
+                fail(f"[bg:{activity}] line {lineno}: lat_us={kvs['lat_us']} > {max_lat}")
+            bg_count += 1
+            bg_activities.add(activity)
+            continue
+
+        rm = rados_re.match(line)
+        if rm:
+            sent_s, tid_s, pg_s, osd_s, acting_s, wr_s, sz_s, lat_s, resends_s, oid_s, ops_s = rm.groups()
+            lat_v = int(lat_s)
+            if lat_v < 0 or lat_v > max_lat:
+                fail(f"rados line {lineno}: lat={lat_v} out of range ({line})")
+            if not oid_s:
+                fail(f"rados line {lineno}: empty object name ({line})")
+            rados_count += 1
+            continue
+
+        fm = fg_re.match(line)
+        if fm:
+            pid = int(fm.group(1))
+            method = fm.group(3)
+            op = fm.group(4)
+            status = int(fm.group(5))
+            target = fm.group(7)
+            lats = [int(fm.group(i)) for i in range(8, 15)]
+            if pid != want_pid:
+                fail(f"fg line {lineno}: pid={pid} != {want_pid}")
+            if method not in valid_methods:
+                fail(f"fg line {lineno}: invalid method '{method}'")
+            if not op or op == "-":
+                fail(f"fg line {lineno}: missing op name: {line}")
+            if not (200 <= status <= 499):
+                fail(f"fg line {lineno}: status={status} outside [200, 499]")
+            total = lats[6]
+            for idx, val in enumerate(lats):
+                if val < 0 or val > max_lat:
+                    fail(f"fg line {lineno}: lat[{idx}]={val} out of range")
+            for idx in range(6):
+                if lats[idx] > total:
+                    fail(f"fg line {lineno}: stage[{idx}]={lats[idx]} > total={total}")
+            if sum(lats[:6]) > total + 6:
+                fail(f"fg line {lineno}: sum(stages)={sum(lats[:6])} > total+6={total + 6}")
+            if not target:
+                fail(f"fg line {lineno}: empty target")
+            fg_count += 1
+            fg_ops.add(op)
+
+print(f"[INFO] rgwtrace console: fg={fg_count} ops={sorted(fg_ops)} rados={rados_count} bg={bg_count} activities={sorted(bg_activities)}")
+if fg_count < min_fg:
+    fail(f"rgwtrace console captured {fg_count} foreground rows, expected >= {min_fg}")
+if rados_count < min_fg:
+    fail(f"rgwtrace console captured {rados_count} correlated RADOS ops, expected >= {min_fg}")
+if "PutObj" not in fg_ops or "GetObj" not in fg_ops:
+    fail(f"rgwtrace console missing PutObj/GetObj diversity: {sorted(fg_ops)}")
+if not (fg_ops & {"ListBucket", "DeleteObj", "PutLC"}):
+    fail(f"rgwtrace console missing metadata op (ListBucket/DeleteObj/PutLC): {sorted(fg_ops)}")
+if bg_count < 2 or len(bg_activities) < 2:
+    fail(f"rgwtrace console captured insufficient background activity: count={bg_count}, activities={sorted(bg_activities)}")
+
+csv_fg = 0
+csv_bg = 0
+with open(csv_path, encoding="utf-8", newline="") as f:
+    reader = csv.DictReader(f)
+    if reader.fieldnames != expected_header:
+        fail(f"CSV header mismatch: {reader.fieldnames} != {expected_header}")
+    for row_num, row in enumerate(reader, 2):
+        for col in ("sched_us", "auth_us", "perm_us", "data_us", "exec_us", "resp_us", "total_us"):
+            val = int(row[col])
+            if val < 0 or val > max_lat:
+                fail(f"CSV row {row_num}: {col}={val} out of range")
+        if row["method"] == "BG":
+            bg_act = row["op"].split(":", 1)[0]
+            if bg_act not in valid_bg:
+                fail(f"CSV row {row_num}: invalid bg activity '{row['op']}'")
+            if row["status"] != "0":
+                fail(f"CSV row {row_num}: bg status={row['status']} != 0")
+            csv_bg += 1
+        else:
+            csv_fg += 1
+
+print(f"[INFO] rgwtrace CSV: fg={csv_fg} bg={csv_bg}")
+if csv_fg < min_fg:
+    fail(f"rgwtrace CSV captured {csv_fg} foreground rows, expected >= {min_fg}")
+if csv_bg < 2:
+    fail(f"rgwtrace CSV captured {csv_bg} background rows, expected >= 2")
+print("[INFO] ✓ All rgwtrace console and CSV output fields validated successfully")
+PY
+}
